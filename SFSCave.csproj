@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>SFSCave</AssemblyName>
+    <RootNamespace>SFSCave</RootNamespace>
+    <LangVersion>9</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GameDir>D:\xiazai\Spaceflight Simulator\Spaceflight Simulator Game</GameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\Assembly-CSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
+    </Reference>
+    <!-- PolygonCollider2D / Rigidbody2D / RigidbodyType2D 在这个模块里，不在 CoreModule -->
+    <Reference Include="UnityEngine.Physics2DModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.Physics2DModule.dll</HintPath>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\0Harmony.dll</HintPath>
+    </Reference>
+    <!-- ModLoader 命名空间在 Assembly-CSharp.dll 里，游戏目录没有独立的 ModLoader.dll -->
+    <!-- 笔刷反馈图形：Canvas 在 UIModule，Image 在 UnityEngine.UI，旧版 Input 在 InputLegacyModule -->
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.UIModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.UI.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+    </Reference>
+    <!-- 屏幕左上角耗时叠加：GUI / GUIContent 在 IMGUIModule -->
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>
