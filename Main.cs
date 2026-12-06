@@ -188,7 +188,7 @@ namespace SFSCave
         public override string ModNameID => "SFSCave";
         public override string DisplayName => "SFS Cave";
         public override string Author => "independent";
-        public override string ModVersion => "0.2.0";
+        public override string ModVersion => "0.4.60";
         public override string MinimumGameVersionNecessary => "1.0";
         public override string Description =>
             "极坐标灯泡模型移植：笔画=空腔(可进入)，红区[b..rSurf]=自建碰撞体(背壁)。垂直洞自动不出红。";

@@ -8,7 +8,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
-    <GameDir>D:\xiazai\Spaceflight Simulator\Spaceflight Simulator Game</GameDir>
+    <GameDir>D:\xiazai\Spaceflight Simulator\1.7\Spaceflight Simulator Game</GameDir>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />

@@ -34,13 +34,114 @@ namespace SFSCave
                 }
 
                 blackMat = new Material(sh);
-                blackMat.color = CaveConfig.strokeColor;
+                // v0.4.22：拖拽涂色带改【纯灰】——岩体暗色在地下对比度不足，
+                // 玩家看不清笔刷轨迹。颜色走配置 strokePreviewColor，便于微调深浅。
+                blackMat.color = CaveConfig.dragPreviewOnly
+                    ? CaveConfig.strokePreviewColor
+                    : CaveConfig.strokeColor;
                 // 【不要】写死 renderQueue。
                 // sortingOrder 只在同一 renderQueue 里生效 —— 之前写 4000，
                 // 而地形材质在更低的队列，黑带于是永远后画、永远压在地形上，
                 // sortingOrder 调到多低都没用。改为每次重建时跟地形材质同队列。
                 return blackMat;
             }
+        }
+
+        // 拖拽预览专用：只画 pending 那一笔，不用整个 ActiveList。
+        // 涂色带在拖拽中存在，松手后由 CaveBrush 清掉（洞已经渲染出来）。
+        public static void RebuildPending(GameObject container, Planet planet)
+        {
+            if (container == null || planet == null) return;
+            Material mat = BlackMaterial;
+            if (mat == null) return;
+            mat.renderQueue = TerrainRenderQueue(container);
+
+            var stroke = CaveStore.GetPending(planet);
+            var vs = new List<Vector3>();
+            var ts = new List<int>();
+            float z = CaveConfig.strokeVizZOffset;
+
+            if (stroke != null && stroke.theta != null && stroke.theta.Length >= 2)
+            {
+                float t = (float)(stroke.halfThickness > 0 ? stroke.halfThickness : CaveConfig.tubeHalfThickness);
+                int n = stroke.theta.Length;
+                var left = new Vector2[n];
+                var right = new Vector2[n];
+                for (int i = 0; i < n; i++)
+                {
+                    Vector2 p = CaveShape.Polar(stroke.theta[i], stroke.radius[i]);
+                    Vector2 prev = (i > 0) ? CaveShape.Polar(stroke.theta[i - 1], stroke.radius[i - 1]) : p;
+                    Vector2 next = (i < n - 1) ? CaveShape.Polar(stroke.theta[i + 1], stroke.radius[i + 1]) : p;
+                    Vector2 dir = next - prev;
+                    if (dir.sqrMagnitude < 1e-6f) dir = Vector2.up;
+                    dir.Normalize();
+                    Vector2 nrm = new Vector2(-dir.y, dir.x);
+                    left[i] = p + nrm * t;
+                    right[i] = p - nrm * t;
+                }
+                for (int i = 0; i + 1 < n; i++)
+                {
+                    int a = vs.Count; vs.Add(ToV3(left[i], z));
+                    int b = vs.Count; vs.Add(ToV3(left[i + 1], z));
+                    int c = vs.Count; vs.Add(ToV3(right[i + 1], z));
+                    int d = vs.Count; vs.Add(ToV3(right[i], z));
+                    ts.Add(a); ts.Add(b); ts.Add(c);
+                    ts.Add(a); ts.Add(c); ts.Add(d);
+                }
+                // 圆笔头：首尾各一个 12 边形圆盘，半径=t。单面三角。
+                AddDisk(vs, ts, CaveShape.Polar(stroke.theta[0], stroke.radius[0]), t, z, 12);
+                AddDisk(vs, ts, CaveShape.Polar(stroke.theta[n - 1], stroke.radius[n - 1]), t, z, 12);
+            }
+            ApplyMesh(container, vs, ts, mat);
+        }
+
+        static void AddDisk(List<Vector3> vs, List<int> ts, Vector2 center, float radius, float z, int sides)
+        {
+            int c = vs.Count;
+            vs.Add(ToV3(center, z));
+            for (int i = 0; i < sides; i++)
+            {
+                double a = System.Math.PI * 2.0 * i / sides;
+                vs.Add(ToV3(center + new Vector2((float)(System.Math.Cos(a) * radius),
+                                                  (float)(System.Math.Sin(a) * radius)), z));
+            }
+            for (int i = 0; i < sides; i++)
+            {
+                ts.Add(c);
+                ts.Add(c + 1 + i);
+                ts.Add(c + 1 + (i + 1) % sides);
+            }
+        }
+
+        static void ApplyMesh(GameObject container, List<Vector3> vs, List<int> ts, Material mat)
+        {
+            Transform tf = container.transform.Find(ChildName);
+            if (vs.Count == 0)
+            {
+                if (tf != null) Object.Destroy(tf.gameObject);
+                return;
+            }
+            if (tf == null)
+            {
+                var child = new GameObject(ChildName);
+                child.transform.SetParent(container.transform, worldPositionStays: false);
+                child.AddComponent<MeshFilter>();
+                var mr = child.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = mat;
+                mr.sortingLayerName = "Default";
+                mr.sortingOrder = CaveConfig.dragPreviewOnly
+                    ? CaveConfig.terrainSortingOrder + 1
+                    : CaveConfig.strokeSortingOrder;
+                tf = child.transform;
+            }
+            var mf = tf.GetComponent<MeshFilter>();
+            var mesh = mf.sharedMesh;
+            if (mesh == null) { mesh = new Mesh(); mf.sharedMesh = mesh; }
+            mesh.Clear();
+            mesh.vertices = vs.ToArray();
+            mesh.triangles = ts.ToArray();
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
         }
 
         public static void Rebuild(GameObject container, Planet planet)
@@ -127,7 +228,11 @@ namespace SFSCave
                 var mr = child.AddComponent<MeshRenderer>();
                 mr.sharedMaterial = mat;
                 mr.sortingLayerName = "Default";
-                mr.sortingOrder = CaveConfig.strokeSortingOrder;    // 最高图层
+                // 拖拽预览（地形不挖）：带要画在地形【上面】才看得见涂色。
+                // 非预览模式：画在地形下面，只有洞里的部分露出来（原行为）。
+                mr.sortingOrder = CaveConfig.dragPreviewOnly
+                    ? CaveConfig.terrainSortingOrder + 1
+                    : CaveConfig.strokeSortingOrder;
                 tf = child.transform;
             }
 

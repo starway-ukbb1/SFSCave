@@ -69,8 +69,11 @@ namespace SFSCave
         public static void Clear(Planet planet)
         {
             if (planet == null) return;
-            store.Remove(Key(planet));
-            seeded.Remove(Key(planet));
+            string k = Key(planet);
+            store.Remove(k);
+            seeded.Remove(k);
+            // 整颗星球的笔画被清空 → 缓存基准不再成立，必须整套作废
+            if (sampleCache != null && sampleCachePlanet == k) ResetCache(k, null);
         }
 
         public static void Add(Planet planet, Stroke s)
@@ -208,26 +211,166 @@ namespace SFSCave
         // 夹在中间的悬空岛就会被当成空腔一起挖掉。
         static readonly List<Span> rawSpans = new List<Span>();
 
+        // ---------- 实验 A：按角度缓存「未截断的合并区间」 ----------
+        // 同一角度的采样只取决于笔画集；rSurf 只在最后一步截断，所以缓存里存
+        // 【未截断】的合并区间，地形/高度变化不会让它失效。
+        // 区间并集满足交换律+结合律：merge(旧笔画并集 ∪ 新笔画raw)
+        // 与 merge(全部raw) 逐段相同，所以增量路径与全量路径等价（cacheVerify 实测）。
+        sealed class SampleCacheEntry
+        {
+            public int baseCount;   // spans 覆盖当前持久笔画的前 baseCount 条
+            public Span[] spans;    // 已合并、未截断；空数组 = 该角无空腔
+        }
+
+        static readonly Span[] noSpans = new Span[0];
+        static Dictionary<double, SampleCacheEntry> sampleCache;
+        static string sampleCachePlanet;
+        static Stroke[] sampleTrail = new Stroke[0];   // 缓存基准笔画快照（只追加）
+        static bool cachedSmoothTube;
+        static double cachedTubeHalf;
+
+        // 供实测观察命中情况
+        public static int CacheHits;
+        public static int CacheMisses;
+        public static int CacheResets;
+
+        static void ResetCache(string planetKey, List<Stroke> persistent)
+        {
+            sampleCache = new Dictionary<double, SampleCacheEntry>();
+            sampleCachePlanet = planetKey;
+            int n = persistent == null ? 0 : persistent.Count;
+            var trail = new Stroke[n];
+            if (persistent != null) for (int i = 0; i < n; i++) trail[i] = persistent[i];
+            sampleTrail = trail;
+            cachedSmoothTube = CaveConfig.smoothTube;
+            cachedTubeHalf = CaveConfig.tubeHalfThickness;
+            CacheResets++;
+        }
+
+        // 缓存只在「无 pending + 笔画集纯追加」时启用。pending 每帧会被替换，
+        // 混进基准会让老结果指向新笔画对象；干脆让带 pending 的调用走全量。
+        static bool TryCache(Planet planet, List<Stroke> list,
+            out Dictionary<double, SampleCacheEntry> cache, out int persistentCount)
+        {
+            cache = null;
+            persistentCount = 0;
+            if (!CaveConfig.sampleCacheEnabled || planet == null || list == null) return false;
+
+            var persistent = Get(planet);
+            int pc = persistent == null ? 0 : persistent.Count;
+            if (list.Count != pc) return false;
+            for (int i = 0; i < pc; i++)
+                if (!ReferenceEquals(list[i], persistent[i])) return false;
+
+            string pk = Key(planet);
+            bool configSame = cachedSmoothTube == CaveConfig.smoothTube
+                           && cachedTubeHalf == CaveConfig.tubeHalfThickness;
+            if (sampleCache == null || sampleCachePlanet != pk || !configSame)
+                ResetCache(pk, persistent);
+            else
+            {
+                if (sampleTrail.Length > pc) ResetCache(pk, persistent);
+                else
+                {
+                    for (int i = 0; i < sampleTrail.Length; i++)
+                        if (!ReferenceEquals(sampleTrail[i], persistent[i])) { ResetCache(pk, persistent); break; }
+                }
+            }
+
+            // 新提交笔画追加进 trail；老条目的 baseCount 仍是 trail 的前缀，照常有效。
+            if (sampleTrail.Length < pc)
+            {
+                var trail = new Stroke[pc];
+                Array.Copy(sampleTrail, trail, sampleTrail.Length);
+                for (int i = sampleTrail.Length; i < pc; i++) trail[i] = persistent[i];
+                sampleTrail = trail;
+            }
+
+            cache = sampleCache;
+            persistentCount = pc;
+            return true;
+        }
+
         public static bool Sample(Planet planet, double theta, double rSurf, List<Span> result)
         {
             return Sample(planet, ActiveList(planet), theta, rSurf, result);
         }
+
+        static readonly List<Span> verifyBuf = new List<Span>();
+        static int verifyWarned;
 
         // 热路径重载：一次重建要采样成百上千个角度，若每个角度都调一次 ActiveList，
         // 拖拽期间（有 pending）就会分配成百上千个临时 List。由调用方取一次传进来。
         public static bool Sample(Planet planet, List<Stroke> list, double theta, double rSurf, List<Span> result)
         {
             if (result == null) return false;
-            result.Clear();
 
+            bool verify = CaveConfig.cacheVerify;
+            if (verify) SampleFull(list, theta, rSurf, verifyBuf);
+
+            bool ok;
+            if (TryCache(planet, list, out var cache, out int persistentCount))
+            {
+                if (cache.TryGetValue(theta, out var entry))
+                    ok = SampleHit(list, theta, rSurf, result, entry, persistentCount);
+                else
+                    ok = SampleMiss(list, theta, rSurf, result, cache, persistentCount);
+            }
+            else
+            {
+                ok = SampleFull(list, theta, rSurf, result);
+            }
+
+            if (verify && !SameSpans(result, verifyBuf))
+            {
+                WarnMismatch(theta, result, verifyBuf);
+                // 校验期以全量结果为准，宁可慢也不让实验代码改坏洞穴
+                result.Clear();
+                result.AddRange(verifyBuf);
+                ok = verifyBuf.Count > 0;
+            }
+            return ok;
+        }
+
+        // 原始全量路径（回退开关 + cacheVerify 参照）。逻辑与实验前逐字一致。
+        // 多区间合并顺序保持不变，闭合圈的悬空岛不会被并成一个区间。
+        static bool SampleFull(List<Stroke> list, double theta, double rSurf, List<Span> result)
+        {
+            result.Clear();
             if (list == null || list.Count == 0) return false;
 
-            // 先收集所有笔画点在该角度上的径向覆盖 [r-t, r+t]
             rawSpans.Clear();
+            CollectRaw(list, 0, theta);
+            if (rawSpans.Count == 0) return false;
 
-            for (int s = 0; s < list.Count; s++)
+            rawSpans.Sort(CompareByA);
+
+            double ca = rawSpans[0].a, cb = rawSpans[0].b;
+            for (int i = 1; i < rawSpans.Count; i++)
+            {
+                if (rawSpans[i].a <= cb)
+                {
+                    if (rawSpans[i].b > cb) cb = rawSpans[i].b;
+                }
+                else
+                {
+                    AddClamped(result, ca, cb, rSurf);
+                    ca = rawSpans[i].a;
+                    cb = rawSpans[i].b;
+                }
+            }
+            AddClamped(result, ca, cb, rSurf);
+
+            return result.Count > 0;
+        }
+
+        // 收集 [startIndex..] 内所有笔画在该角度的径向覆盖 —— 原 Sample 内层循环原样搬出。
+        static void CollectRaw(List<Stroke> list, int startIndex, double theta)
+        {
+            for (int s = startIndex; s < list.Count; s++)
             {
                 Stroke st = list[s];
+                if (st == null || st.theta == null || st.theta.Length == 0) continue;
                 double t = st.halfThickness > 0 ? st.halfThickness : CaveConfig.tubeHalfThickness;
 
                 // 角向包围盒快速剔除（余量 = 管半厚度换算成的角度）
@@ -235,15 +378,12 @@ namespace SFSCave
                 if (Math.Abs(AngleDiff(theta, st.thetaMid)) > st.thetaHalf + slack) continue;
 
                 // 二分窗口：圆管模型下只有 |Δθ| ≤ asin(t/r) 的点才可能命中。
-                // refRadius 是全笔画最小半径 → 用它算出的窗口最大（最保守），
-                // 窗口外的点本来也会被 perp > t 剔除，结果与全量扫描完全一致。
-                // 长笔画 × 上千采样角时，内层循环从 O(点数) 降到 O(log 点数 + 命中数)。
+                // refRadius 是全笔画最小半径 → 窗口最保守，结果与全量扫描完全一致。
                 double[] th = st.thetaSorted;
                 double[] rr = st.radiusSorted;
 
                 if (th == null || th.Length != st.theta.Length)
                 {
-                    // 兜底：没排过序的手工构造笔画，退回全量扫描
                     th = st.theta; rr = st.radius;
                     for (int i = 0; i < th.Length; i++) EmitSpan(rr[i], th[i], t, theta);
                     continue;
@@ -278,14 +418,19 @@ namespace SFSCave
                     EmitRange(st, lo, hi, t, theta);
                 }
             }
+        }
 
-            if (rawSpans.Count == 0) return false;
+        // 合并缓冲：rawSpans → 未截断区间集合，复用数组避免每角分配。
+        static Span[] mergeBuf = new Span[16];
 
-            // 按内边界排序后合并重叠 → 得到若干个互不相交的空腔区间。
-            // 这一步是「悬空岛不被削掉」的关键：闭合圈会产生 2 个区间，
-            // 它们【不能】被合并，否则中间的岛就没了。
+        static Span[] MergeRaw(out int count)
+        {
+            count = 0;
+            if (rawSpans.Count == 0) return mergeBuf;
+            if (mergeBuf.Length < rawSpans.Count)
+                mergeBuf = new Span[Math.Max(rawSpans.Count, mergeBuf.Length * 2)];
+
             rawSpans.Sort(CompareByA);
-
             double ca = rawSpans[0].a, cb = rawSpans[0].b;
             for (int i = 1; i < rawSpans.Count; i++)
             {
@@ -295,14 +440,115 @@ namespace SFSCave
                 }
                 else
                 {
-                    AddClamped(result, ca, cb, rSurf);
+                    mergeBuf[count++] = new Span { a = ca, b = cb };
                     ca = rawSpans[i].a;
                     cb = rawSpans[i].b;
                 }
             }
-            AddClamped(result, ca, cb, rSurf);
+            mergeBuf[count++] = new Span { a = ca, b = cb };
+            return mergeBuf;
+        }
 
+        static bool ClampMerged(List<Span> result, Span[] merged, int count, double rSurf)
+        {
+            result.Clear();
+            for (int i = 0; i < count; i++) AddClamped(result, merged[i].a, merged[i].b, rSurf);
             return result.Count > 0;
+        }
+
+        static Span[] CopySpans(Span[] src, int count)
+        {
+            if (count == 0) return noSpans;
+            var dst = new Span[count];
+            Array.Copy(src, dst, count);
+            return dst;
+        }
+
+        // 命中：只重算新增笔画，其余区间从缓存取；顺手把该角升级到最新笔画集。
+        static bool SampleHit(List<Stroke> list, double theta, double rSurf, List<Span> result,
+            SampleCacheEntry entry, int persistentCount)
+        {
+            rawSpans.Clear();
+            CollectRaw(list, entry.baseCount, theta);
+            var cached = entry.spans;
+            if (cached != null)
+                for (int i = 0; i < cached.Length; i++) rawSpans.Add(cached[i]);
+            CacheHits++;
+
+            if (rawSpans.Count == 0) { result.Clear(); return false; }
+            var merged = MergeRaw(out int count);
+            bool ok = ClampMerged(result, merged, count, rSurf);
+
+            if (persistentCount > entry.baseCount)
+            {
+                entry.spans = CopySpans(merged, count);
+                entry.baseCount = persistentCount;
+            }
+            return ok;
+        }
+
+        // 未命中：全量算一次并把该角按当前笔画集存进缓存。
+        static bool SampleMiss(List<Stroke> list, double theta, double rSurf, List<Span> result,
+            Dictionary<double, SampleCacheEntry> cache, int persistentCount)
+        {
+            rawSpans.Clear();
+            CollectRaw(list, 0, theta);
+            CacheMisses++;
+
+            var merged = MergeRaw(out int count);
+            bool ok = ClampMerged(result, merged, count, rSurf);
+
+            if (cache.Count >= CaveConfig.sampleCacheMaxEntries)
+            {
+                cache.Clear();
+                CacheResets++;
+            }
+            cache[theta] = new SampleCacheEntry
+            {
+                baseCount = persistentCount,
+                spans = CopySpans(merged, count)
+            };
+            return ok;
+        }
+
+        // ---------- cacheVerify 对照 ----------
+        static bool SameSpans(List<Span> a, List<Span> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                if (Math.Abs(a[i].a - b[i].a) > 1e-6 || Math.Abs(a[i].b - b[i].b) > 1e-6)
+                    return false;
+            return true;
+        }
+
+        static void WarnMismatch(double theta, List<Span> opt, List<Span> full)
+        {
+            if (verifyWarned >= 20)
+            {
+                if (verifyWarned == 20)
+                    CaveLog.Warn("[cacheVerify] 差异过多，后续详情省略（已采用全量结果保证正确）");
+                verifyWarned++;
+                return;
+            }
+            verifyWarned++;
+
+            var sb = new System.Text.StringBuilder();
+            int n = Math.Min(opt.Count, full.Count);
+            int shown = 0;
+            for (int i = 0; i < n && shown < 3; i++)
+            {
+                if (Math.Abs(opt[i].a - full[i].a) > 1e-6 || Math.Abs(opt[i].b - full[i].b) > 1e-6)
+                {
+                    sb.Append($" #{i}: 缓存[{opt[i].a:F6},{opt[i].b:F6}] 全量[{full[i].a:F6},{full[i].b:F6}]");
+                    shown++;
+                }
+            }
+            for (int i = n; i < opt.Count && shown < 3; i++)
+            { sb.Append($" #{i}: 缓存[{opt[i].a:F6},{opt[i].b:F6}] 全量[无]"); shown++; }
+            for (int i = n; i < full.Count && shown < 3; i++)
+            { sb.Append($" #{i}: 缓存[无] 全量[{full[i].a:F6},{full[i].b:F6}]"); shown++; }
+
+            CaveLog.Warn($"[cacheVerify] θ={theta:F9} 区间数 缓存={opt.Count} 全量={full.Count}{sb}");
         }
 
         static int CompareByA(Span x, Span y)

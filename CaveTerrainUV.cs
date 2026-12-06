@@ -36,6 +36,7 @@ namespace SFSCave
 
         double[] heights;               // 长度 n+1：本 chunk 采样角 + 一个「下一原生步长」处
         double[] texSamples;            // 长度 n：贴图索引
+        double[] sampleTheta;           // 长度 n：与 texSamples 一一对应的采样角（Uv3At 按角度查用）
 
         public readonly bool hasWater;
 
@@ -107,6 +108,7 @@ namespace SFSCave
         // 贴图索引（uv3.y）。原生调 TerrainSampler.GetTextureSamples(planet.data, angles)。
         public void SetTextureSamples(double[] theta)
         {
+            sampleTheta = theta;   // 记下与 texSamples 一一对应的角度，供 Uv3At 按角度反查
             texSamples = null;
             try
             {
@@ -179,6 +181,42 @@ namespace SFSCave
                 tex = (float)texSamples[k];
 
             return new Vector2(slope, tex);
+        }
+
+        // v0.4.53：按【顶点实际角度】取 uv3（贴图索引 + 坡度）。
+        //
+        // 为什么需要它：自建 path 的顶点来自碰撞采样角 cTheta（colliderSegments=64，
+        // 且向两侧各多探一个 seam eps），而 uvC 是按【视觉】采样角（几百点、无 eps）
+        // 构造的。两者的 heigths/texSamples 数组长度和角度基准都不一样。
+        // 旧代码在 TriangulatePath 里用 NearestTheta(cTheta, th) 求出 k —— 那是
+        // cTheta 的下标 —— 却拿它去索引 uvC 的视觉数组，索引整个错位：
+        //   uv3.y 取到别处的贴图索引 → 本该是草地的位置采到沙滩贴图 → 地表冒出白块。
+        // 这里改成按顶点真实角度在 uvC 自己的 sampleTheta 里找下标，从根上对齐。
+        public Vector2 Uv3At(double th)
+        {
+            int k = NearestIndex(sampleTheta, th);
+            return Uv3(k);
+        }
+
+        // v0.4.56：按顶点真实角度取采样角下标，供 uv4/uv5（水线）按同一套数组查。
+        public int IndexAt(double th)
+        {
+            return NearestIndex(sampleTheta, th);
+        }
+
+        // 在单调递增的 theta 数组里找最接近 th 的下标。
+        static int NearestIndex(double[] theta, double th)
+        {
+            if (theta == null || theta.Length == 0) return 0;
+            int lo = 0, hi = theta.Length - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (theta[mid] < th) lo = mid + 1; else hi = mid;
+            }
+            int a = lo > 0 ? lo - 1 : 0;
+            int b = lo < theta.Length - 1 ? lo : theta.Length - 1;
+            return Math.Abs(theta[a] - th) <= Math.Abs(theta[b] - th) ? a : b;
         }
 
         // ---- uv4 / uv5：水线（仅水行星需要） ----

@@ -148,6 +148,8 @@ namespace SFSCave
         //   地壳  灰褐，玄武岩/花岗岩混合
         //   地幔  深橄榄绿（橄榄岩）—— 但会被辉光盖过
         //   地核  铁镍合金，暗金属灰 —— 同上
+        public static Color RockColorPublic(int layer) => RockColor(layer);
+
         static Color RockColor(int layer)
         {
             switch (layer)

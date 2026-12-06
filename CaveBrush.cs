@@ -63,20 +63,76 @@ namespace SFSCave
 
         void OnGUI()
         {
+            // v0.4.24：红区 debug 从编译期开关改成运行时按钮，永远可见。
+            if (GUI.Button(new Rect(Screen.width - 166f, 10f, 156f, 24f),
+                    "红区 debug " + (CaveConfig.debugDrawColliders ? "开" : "关")))
+            {
+                CaveConfig.debugDrawColliders = !CaveConfig.debugDrawColliders;
+                CaveRuntime.RefreshRedViz(planet);
+            }
+
+            // v0.4.58：运行时切换洞壁 uv.y 模式，循环 depth，找不条纹又不纯色的值。
+            if (GUI.Button(new Rect(Screen.width - 166f, 66f, 156f, 24f),
+                    "洞壁UV " + (CaveConfig.caveWallRadialUv ? "深" + CaveConfig.caveWallUvDepth.ToString("0") : "绝对r")))
+            {
+                if (!CaveConfig.caveWallRadialUv)
+                    CaveConfig.caveWallRadialUv = true;   // 首次点：进相对洞深模式
+                else
+                {
+                    float[] depths = { 50f, 200f, 1000f, 5000f, 20000f, -1f };
+                    int idx = -1;
+                    for (int i = 0; i < depths.Length; i++)
+                        if (System.Math.Abs(depths[i] - CaveConfig.caveWallUvDepth) < 0.5f) { idx = i; break; }
+                    idx = (idx + 1) % depths.Length;
+                    if (depths[idx] < 0f)
+                        CaveConfig.caveWallRadialUv = false;   // 最后一项：回退绝对半径
+                    else
+                        CaveConfig.caveWallUvDepth = depths[idx];
+                }
+                if (planet != null) CaveRuntime.ForceRebuildVisual(planet);
+            }
+
+            // v0.4.50：标可疑细丝（漏网段）——强制重算碰撞以重新收集，再重画红/黄
+            if (GUI.Button(new Rect(Screen.width - 166f, 38f, 156f, 24f),
+                    "标可疑丝 " + (CaveConfig.markSuspectSpurs ? "开" : "关")))
+            {
+                CaveConfig.markSuspectSpurs = !CaveConfig.markSuspectSpurs;
+                if (planet != null)
+                {
+                    CaveConfig.debugDrawColliders = true;
+                    CaveRuntime.ForceRebuildColliders(planet);
+                    CaveRuntime.RefreshRedViz(planet);
+                }
+            }
+
             if (!CaveConfig.showTimingOverlay) return;
 
             fpsSmoothed = Mathf.Lerp(fpsSmoothed, 1f / Mathf.Max(Time.deltaTime, 1e-4f), 0.1f);
 
-            GUI.Box(new Rect(10f, 10f, 356f, 116f), GUIContent.none);
+            GUI.Box(new Rect(10f, 10f, 380f, 276f), GUIContent.none);
 
             float y = 16f;
             Row(ref y, $"SFSCave   挖掘模式 {(active ? "开" : "关")}   [{CaveConfig.brushToggleKey}]");
             Row(ref y, $"FPS {fpsSmoothed:F0}" + (fpsSmoothed < 20f ? "   ← 太低，笔画会被饿死" : ""));
             Row(ref y, $"渲染 {CaveRuntime.lastVisualMs:F1} ms / {CaveRuntime.lastVisualChunks} chunk");
+            Row(ref y, $"  有洞 {CaveRuntime.statVisCavityChunks} / 重铺 {CaveRuntime.statVisRebuiltChunks}" +
+                       $" · 采样 {CaveRuntime.statVisSampleMs:F0} + 网格 {CaveRuntime.statVisMeshMs:F0} ms");
+            string meth = !CaveConfig.bulbColliderModel ? "Band"
+                : !CaveConfig.ufModel ? "FloodFill"
+                : CaveConfig.ufLocalEnvelope ? "UF-局部包络" : "UF-分层";
+            Row(ref y, $"meth {meth}   渲染=碰撞 {(CaveConfig.renderMatchesCollider ? "严格同源" : "旧分离")}");
             Row(ref y, $"重建碰撞体 {CaveRuntime.lastColliderMs:F1} ms / {CaveRuntime.lastColliderChunks}");
             Row(ref y, $"笔画 {CaveStore.ActiveCount(planet)} 条  本条 {points?.Count ?? 0} 点  半厚 {strokeHalfThickness:F1} m");
             if (ringSkew > 2f)
                 Row(ref y, $"落点偏差 {ringSkew:F1} px   ← 换算链有偏，看日志");
+
+            // ---- 自建碰撞体扫描汇总（诊断 U 形中心接缝用）----
+            y += 6f;
+            Row(ref y, "── 碰撞体扫描 ──");
+            Row(ref y, $"登记块 {CaveRuntime.statRegisteredChunks}   含顶板 {CaveRuntime.statChunksWithRed}");
+            Row(ref y, $"自建 path 总数 {CaveRuntime.statTotalRedPaths}   单块最多 {CaveRuntime.statMaxPathsPerChunk}");
+            Row(ref y, $"采样点 {CaveRuntime.statSamplePoints}   空腔点 {CaveRuntime.statCavityPoints}   实体层 {CaveRuntime.statRedLayers}");
+            Row(ref y, $"逐块日志 {(CaveConfig.logColliderDetail ? "开(Player.log)" : "关")}");
         }
 
         static void Row(ref float y, string text)
@@ -89,6 +145,7 @@ namespace SFSCave
         {
             if (!CaveConfig.enabled)
             {
+                CaveConfig.dragLowDetail = false;   // 保险：异常路径也要恢复完整密度
                 SetVisible(false);
                 return;
             }
@@ -270,6 +327,8 @@ namespace SFSCave
         {
             points = new List<Vector2>();
             strokeHalfThickness = 0;
+            // 拖拽中降采样密度：预览跟手；收笔 CommitStroke 前会恢复完整密度
+            CaveConfig.dragLowDetail = true;
 
             Vector2 c;
             string centerStr = TryGetPlanetCenter(planet, out c)
@@ -296,6 +355,26 @@ namespace SFSCave
             // 逻辑层照常记录，不做"地表以上就丢弃"的裁剪。
             // 黑线在天上那一截属于【渲染层】的问题，应在 CaveStrokeViz 里裁，
             // 在这里 return 会连带把洞也挖不出来 —— 别把渲染问题和逻辑混在一起。
+            double t = strokeHalfThickness > 0 ? strokeHalfThickness : CaveConfig.tubeHalfThickness;
+
+            // 实时绘制补点：鼠标拖快/转弯时一帧跨几百像素，只采一个点会让相邻笔刷点
+            // 世界间距 >> 2t → 圆管断裂 → 每点一个独立空腔/碰撞体（缝+自建体过多）。
+            // 在两点间按 <= ratio×t 插值，保证圆管连续重叠。
+            if (CaveConfig.brushInterpolate && points.Count > 0 && t > 0)
+            {
+                Vector2 prev = points[points.Count - 1];
+                double worldGap = (local - prev).magnitude;
+                double wantStep = CaveConfig.brushInterpSpacingRatio * t;
+                if (wantStep > 0 && worldGap > wantStep)
+                {
+                    int steps = (int)System.Math.Ceiling(worldGap / wantStep);
+                    if (steps > CaveConfig.brushInterpMaxPoints) steps = CaveConfig.brushInterpMaxPoints;
+                    for (int i = 1; i < steps; i++)
+                        points.Add(Vector2.Lerp(prev, local, (float)i / steps));
+                    CaveLog.Verbose($"补点：世界间距 {worldGap:F1}m > {wantStep:F1}m，插入 {steps - 1} 点");
+                }
+            }
+
             points.Add(local);
             lastScreen = new Vector2(screen.x, screen.y);
 
@@ -307,7 +386,6 @@ namespace SFSCave
 
             // 顶板是否存在的判据：管顶 (r + t) 必须还在地表 (rSurf) 以下，
             // 也就是 深度 > 管半厚度。不满足时洞是"通地表"的，按模型不出红。
-            double t = strokeHalfThickness > 0 ? strokeHalfThickness : CaveConfig.tubeHalfThickness;
             bool tooShallow = depth < t;
 
             CaveLog.Info($"笔画点 {points.Count}: r={local.magnitude:F1}m, 地表={rs:F1}m, " +
@@ -322,6 +400,10 @@ namespace SFSCave
 
         void EndStroke()
         {
+            // 收笔：恢复完整采样密度，让 CommitStroke 的重建成最终质量
+            CaveConfig.dragLowDetail = false;
+            // 拖拽涂色带在洞渲染出来后立即消失（CommitStroke 后面会重建真实 mesh）
+            if (CaveConfig.dragPreviewOnly) ClearStrokeViz();
             if (points != null && points.Count >= 1)
             {
                 CaveLog.Brush($"收笔：{points.Count} 点 → 提交并重建碰撞体");
@@ -336,6 +418,7 @@ namespace SFSCave
 
         void AbortStroke()
         {
+            CaveConfig.dragLowDetail = false;
             if (points != null)
             {
                 CaveStore.ClearPending(planet);
@@ -407,6 +490,28 @@ namespace SFSCave
         // ---------- 笔画轨迹可视化（黑色，最高图层） ----------
         void UpdateStrokeViz()
         {
+            // 拖拽只涂色模式：涂色带只跟 pending 那一笔，松手后由 EndStroke 清掉。
+            if (CaveConfig.dragPreviewOnly)
+            {
+                if (!active || points == null || points.Count == 0)
+                {
+                    ClearStrokeViz();
+                    return;
+                }
+                if (strokeVizGo == null)
+                {
+                    strokeVizGo = new GameObject("SFSCave.StrokeViz");
+                    Transform root0;
+                    if (CaveRuntime.TryGetPlanetRoot(planet, out root0))
+                        strokeVizGo.transform.SetParent(root0, worldPositionStays: false);
+                    else strokeVizGo.transform.SetParent(transform, worldPositionStays: false);
+                    strokeVizGo.transform.localPosition = Vector3.zero;
+                    strokeVizGo.transform.localRotation = Quaternion.identity;
+                }
+                CaveStrokeViz.RebuildPending(strokeVizGo, planet);
+                return;
+            }
+
             if (!CaveConfig.debugDrawStrokes)
             {
                 ClearStrokeViz();

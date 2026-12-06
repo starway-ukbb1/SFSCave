@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using SFS.World;
 using SFS.World.Terrain;
 using SFS.WorldBase;
@@ -26,6 +27,9 @@ namespace SFSCave
             public double size;      // 该 chunk 的角宽（归一化）。登记时算一次，别每帧重算
             public int segments;     // 基底采样段数。lod/size 定了就不变，登记时算一次
             public bool modified;    // 网格是否被我们改写过（无洞且没改过的 chunk 可以跳过重铺）
+            // v0.4.34：脏标记。记录上次按哪个笔画版本处理过这个文件；版本没变就复用上次的网格。
+            // -1 = 从未处理（新登记的块必走一次）。
+            public int lastAppliedVersion = -1;
         }
 
         class ColliderEntry
@@ -36,6 +40,17 @@ namespace SFSCave
             public double from;
             public double size;
             public Vector2 position;   // 原生碰撞体的局部坐标原点（points 相对它）
+
+            // 最近一次 ApplyCollider 的结果，给诊断面板/日志用。
+            public int redPathCount;       // 该块自建碰撞体 path 数（0 = 没有顶板）
+            public int sampleCount;        // 该块采样角数
+            public int cavityPoints;       // 含空腔的采样点数
+            public int layerCount;         // 检出实体层数（红区+悬空岛）
+            public Vector2[][] lastPaths;  // 最近一次 BuildShadowPaths 发出的 path（debug 红区严格复用）
+            // v0.4.50：本块漏网可疑细丝段（debug 黄色标记缓存）
+            public CaveShape.SuspectSpur[] lastSuspects;
+            // v0.4.34：脏标记。碰撞几何只随笔画版本变化；版本没变则不重采样、不 SetPath。
+            public int lastAppliedVersion = -1;
         }
 
         static readonly List<VisualEntry> visuals = new List<VisualEntry>();
@@ -298,6 +313,28 @@ namespace SFSCave
         public static int lastVisualChunks;
         public static int lastColliderChunks;
 
+        // v0.4.15 诊断：拖拽渲染时「匹配到 N 个 chunk，其中几个真有洞、几个真重铺」。
+        // 用来判断瓶颈是过滤太松（白重建无洞 chunk）还是单 chunk 重建太慢。
+        public static int statVisCavityChunks;    // 本次渲染中 cavities 非空腔的 chunk 数
+        public static int statVisRebuiltChunks;   // 本次渲染中真正 Clear+重铺 mesh 的 chunk 数
+        public static double statVisSampleMs;     // SampleRange 累计耗时
+        public static double statVisMeshMs;       // 三套 mesh 重建累计耗时
+        // v0.4.47：mesh 内部四段细分（诊断耳切优化收益，默认汇总在 statVisMeshMs 里）
+        public static double statMeshCoreMs;      // 核心层 BuildCoreMesh + 上传
+        public static double statMeshUfMs;        // 上覆层 BuildUFPaths（采样+分层+切除）
+        public static double statMeshTriMs;       // BuildShadowMeshFromPaths 三角化 + UV
+        public static double statMeshUploadMs;    // 两套 mesh 的 Clear/vertices/triangles/normals
+
+        // 自建碰撞体汇总统计（给诊断面板用）。
+        // RebuildColliders() 跑完后刷新，反映"当前扫描到的全局状态"而非单块。
+        public static int statRegisteredChunks;    // 已登记的碰撞块总数
+        public static int statChunksWithRed;       // 其中含自建 path 的块数
+        public static int statTotalRedPaths;       // 自建 path 总数（= 实际碰撞体个数）
+        public static int statMaxPathsPerChunk;    // 单块最多 path 数（U 形接缝诊断关键）
+        public static int statSamplePoints;        // 参与采样的角度总数
+        public static int statCavityPoints;        // 命中空腔的采样点数
+        public static int statRedLayers;           // 检出的实体层（红区+悬空岛）总数
+
         // ---------- 登记（由 CavePatch 在两次注入里调用） ----------
         public static void RegisterVisual(Chunk chunk, Planet planet, double from, int lod)
         {
@@ -368,6 +405,27 @@ namespace SFSCave
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             int count = 0;
+            statVisCavityChunks = 0;
+            statVisRebuiltChunks = 0;
+            statVisSampleMs = 0;
+            statVisMeshMs = 0;
+            // v0.4.47：四段细分计时清零
+            statMeshCoreMs = 0;
+            statMeshUfMs = 0;
+            statMeshTriMs = 0;
+            statMeshUploadMs = 0;
+            CaveShape.perfBuildUfMs = 0;
+            CaveShape.perfEmitMs = 0;
+            CaveShape.perfFilterMs = 0;
+            CaveShape.perfSpurMs = 0;
+            CaveShape.perfEmitCalls = 0;
+            CaveShape.perfEmitVerts = 0;
+            CaveShape.perfEmitLoopMs = 0;
+            CaveShape.perfEmitSimplifyMs = 0;
+            CaveShape.perfEmitDecimateMs = 0;
+            CaveShape.perfEmitEndcapMs = 0;
+            CaveShape.perfEmitExpandMs = 0;
+            CaveShape.perfEmitAreaMs = 0;
 
             for (int i = visuals.Count - 1; i >= 0; i--)
             {
@@ -385,7 +443,25 @@ namespace SFSCave
             lastVisualMs = sw.Elapsed.TotalMilliseconds;
             lastVisualChunks = count;
             if (count > 0)
-                CaveLog.Timing($"渲染 {planet.codeName} × {count} chunk", lastVisualMs);
+            {
+                CaveLog.Timing($"渲染 {planet.codeName} × {count} chunk（有洞 {statVisCavityChunks} 重铺 {statVisRebuiltChunks}）" +
+                    $" 采样 {statVisSampleMs:F0}ms + 建网格 {statVisMeshMs:F0}ms", lastVisualMs);
+                // v0.4.47：建网格四段细分，定位耳切优化收益
+                CaveLog.Info($"[网格细分] 核心={statMeshCoreMs:F0}ms UF+切除={statMeshUfMs:F0}ms " +
+                    $"三角化={statMeshTriMs:F0}ms 上传={statMeshUploadMs:F0}ms");
+                if (CaveShape.ufPathPerfDiag)
+                {
+                    CaveLog.Info($"[UF细分] BuildUF={CaveShape.perfBuildUfMs:F0}ms Emit={CaveShape.perfEmitMs:F0}ms " +
+                        $"过滤全程={CaveShape.perfFilterMs:F0}ms 其中细刺切除={CaveShape.perfSpurMs:F0}ms");
+                    CaveLog.Info($"[Emit细分] 调用={CaveShape.perfEmitCalls}次 顶点={CaveShape.perfEmitVerts} " +
+                        $"建环={CaveShape.perfEmitLoopMs:F0} 简化1={CaveShape.perfEmitSimplifyMs:F0} " +
+                        $"抽稀={CaveShape.perfEmitDecimateMs:F0} 外扩={CaveShape.perfEmitEndcapMs:F0} " +
+                        $"简化2={CaveShape.perfEmitExpandMs:F0} 面积={CaveShape.perfEmitAreaMs:F0}ms");
+                }
+                // v0.4.42：缓存命中统计（累计值），确认采样缓存是否在生效
+                CaveLog.Info($"[缓存] 采样命中={CaveStore.CacheHits} 未命中={CaveStore.CacheMisses} 重建={CaveStore.CacheResets} " +
+                    $"(启用={CaveConfig.sampleCacheEnabled})");
+            }
         }
 
         // 求碰撞体 chunk 的局部坐标原点 position。
@@ -546,6 +622,7 @@ namespace SFSCave
             lastColliderChunks = count;
             if (count > 0)
                 CaveLog.Timing($"重建碰撞体 {planet.codeName} × {count}", lastColliderMs);
+            RefreshStats(planet);
         }
 
         public static void RebuildCollidersLast(Planet planet)
@@ -555,6 +632,41 @@ namespace SFSCave
             if (e.planet != planet || e.go == null || e.collider == null) return;
             try { ApplyCollider(e); }
             catch (Exception ex) { Debug.LogException(ex); }
+            RefreshStats(planet);
+        }
+
+        // 汇总所有已登记碰撞块的诊断数据，给面板和日志用。
+        // 注意：只统计当前行星的块 —— 面板显示的是"你正在看的这颗星"。
+        public static void RefreshStats(Planet planet)
+        {
+            int registered = 0, withRed = 0, totalPaths = 0, maxPaths = 0;
+            int samples = 0, cavityPts = 0, layers = 0;
+            for (int i = 0; i < colliders.Count; i++)
+            {
+                var e = colliders[i];
+                if (e.planet != planet || e.go == null) continue;
+                registered++;
+                if (e.redPathCount > 0) withRed++;
+                totalPaths += e.redPathCount;
+                if (e.redPathCount > maxPaths) maxPaths = e.redPathCount;
+                samples += e.sampleCount;
+                cavityPts += e.cavityPoints;
+                layers += e.layerCount;
+            }
+            statRegisteredChunks = registered;
+            statChunksWithRed = withRed;
+            statTotalRedPaths = totalPaths;
+            statMaxPathsPerChunk = maxPaths;
+            statSamplePoints = samples;
+            statCavityPoints = cavityPts;
+            statRedLayers = layers;
+
+            if (CaveConfig.logColliderDetail)
+            {
+                CaveLog.Info($"[碰撞汇总] {planet.codeName}：登记块 {registered} | 含顶板 {withRed} | " +
+                    $"自建 path 总数 {totalPaths} | 单块最多 {maxPaths} | " +
+                    $"采样点 {samples}（空腔 {cavityPts}）| 实体层 {layers}");
+            }
         }
 
         // 只重建与这条笔画角域重叠的碰撞块。
@@ -580,6 +692,12 @@ namespace SFSCave
             double mid = NormTau(stroke.thetaMid);
             double half = stroke.thetaHalf + slack;
 
+            // 【临时诊断 v0.4.22】打印笔画角向范围 + 每个碰撞块是否重建，定位"中途 chunk 没通知"的吃洞。
+            // 每个 chunk 都在 collider 上标 modified 过；这里只看本次过滤判定。
+            CaveLog.Info($"【重建诊断】笔画 mid={mid * 180.0 / Math.PI:F2}° half={half * 180.0 / Math.PI:F2}° " +
+                         $"原始 thetaHalf={stroke.thetaHalf * 180.0 / Math.PI:F2}° slack={slack * 180.0 / Math.PI:F2}° " +
+                         $"点数={stroke.theta.Length} rMin={stroke.refRadius:F1}");
+
             for (int i = colliders.Count - 1; i >= 0; i--)
             {
                 var e = colliders[i];
@@ -587,7 +705,10 @@ namespace SFSCave
 
                 double start = NormTau(e.from * TAU);
                 double span = e.size * TAU;
-                if (!InArc(mid, start, span, half)) continue;
+                bool hit = InArc(mid, start, span, half);
+                CaveLog.Info($"  块[{i}] 角域[{start * 180.0 / Math.PI:F2}°..{(start + span) * 180.0 / Math.PI:F2}°] " +
+                             $"size={span * 180.0 / Math.PI:F2}° → {(hit ? "重建" : "跳过")}");
+                if (!hit) continue;
 
                 try { ApplyCollider(e); count++; }
                 catch (Exception ex) { Debug.LogException(ex); }
@@ -599,6 +720,7 @@ namespace SFSCave
             lastColliderChunks = count;
             if (count > 0)
                 CaveLog.Timing($"重建碰撞体 {planet.codeName} × {count}", lastColliderMs);
+            RefreshStats(planet);
         }
 
         // ---------- 笔刷三阶段 ----------
@@ -613,6 +735,11 @@ namespace SFSCave
 
             // 数据每帧都更新（保证采样/碰撞体算的是最新笔画）
             CaveStore.SetPending(planet, stroke);
+
+            // v0.4.17：拖拽只更新轻量笔画带（由 CaveStrokeViz 跟随 CaveStore.Version），
+            // 不重建地形 mesh —— 那是 500ms 的卡顿源，且拖拽期间飞船本来也下不去。
+            // 松手 CommitStroke 会一次性做全 mesh + collider。
+            if (CaveConfig.dragPreviewOnly) return;
 
             // 网格重建要节流：每加一个点就全量重建一次，拖快了会直接卡死。
             // （把 brushRenderInterval 调大即可变相关闭拖拽实时预览）
@@ -668,20 +795,29 @@ namespace SFSCave
             Chunk chunk = e.chunk;
             if (!HasTerrain(planet)) return;
 
+            // 水面网格状态：与笔画版本无关，任何情况下都要维护（地下模式切换也靠这里）。
+            if (CaveConfig.disableWater && chunk.waterTransform != null)
+                chunk.waterTransform.gameObject.SetActive(!Underground);
+
+            // v0.4.34 脏标记：笔画集版本没变 → 这块网格和上次一模一样，整块跳过，
+            // 省掉采样 + 建网格（收笔后重复全量刷新、拖拽节流重复触发都吃这个）。
+            // 新块 lastAppliedVersion=-1，必走一次；提交/拖拽都会 Bump version，
+            // 覆盖块不会误跳过。关掉开关可回退到"每次全算"。
+            int curVer = CaveStore.Version(planet);
+            if (CaveConfig.chunkDirtyEnabled && e.lastAppliedVersion == curVer) return;
+
             // 角宽/段数都用登记时缓存的值：每次重建再调 GetChunkSize_Angular /
             // SegmentsFor（内含 GetMaxLOD + GetVerticeCount）纯属白烧。
             double size = e.size;
             if (!(size > 0)) return;
 
             int segments = e.segments > 0 ? e.segments : SegmentsFor(planet, size, e.lod);
+            var sampleSw = System.Diagnostics.Stopwatch.StartNew();
             CaveShape.SampleRange(planet, e.from, size, segments, e.lod,
                 out var theta, out var rSurf, out var cavities, out var uvC);
+            statVisSampleMs += sampleSw.Elapsed.TotalMilliseconds;
 
             CaveLog.Verbose($"视觉重算 LOD{e.lod}：{segments} 基底段 → 实际 {theta.Length} 采样点");
-
-            // 水面网格状态：无论下面跳不跳过网格重铺都要维护
-            if (CaveConfig.disableWater && chunk.waterTransform != null)
-                chunk.waterTransform.gameObject.SetActive(!Underground);
 
             // 无洞且从未改写过 → 原生网格本来就是对的，跳过整块重铺。
             // 一条笔画的角向包围盒常波及相邻几个 chunk，真正被挖到的往往只有一两个，
@@ -689,8 +825,12 @@ namespace SFSCave
             bool anyCavity = false;
             for (int i = 0; i < cavities.Length; i++)
                 if (cavities[i] != null && cavities[i].Count > 0) { anyCavity = true; break; }
-            if (!anyCavity && !e.modified) return;
+            if (anyCavity) statVisCavityChunks++;
+            if (!anyCavity && !e.modified) { e.lastAppliedVersion = curVer; return; }
+            statVisRebuiltChunks++;
             e.modified = true;
+            var meshSw = System.Diagnostics.Stopwatch.StartNew();
+            var segSw = System.Diagnostics.Stopwatch.StartNew();
 
             Vector3 offsetV = chunk.terrainTransform.localPosition;
 
@@ -705,10 +845,39 @@ namespace SFSCave
             ApplyUv(mesh, lmuv);
             mesh.RecalculateNormals();
             mesh.RecalculateBounds();
+            statMeshCoreMs += segSw.Elapsed.TotalMilliseconds; segSw.Restart();
 
-            // 上覆实体层：红区地壳（topIndex 0）+ 各层悬空岛，双面可见
-            CaveShape.BuildUpperMesh(planet, theta, rSurf, cavities, offsetV, uvC,
-                out var rv, out var rt, out var rmuv);
+            // 上覆实体层：灯泡模型的背光区（与碰撞一致）或旧的三层空腔上方实体
+            Vector3[] rv; int[] rt; CaveShape.MeshUv rmuv;
+            if (CaveConfig.renderMatchesCollider)
+            {
+                // v0.4.34：渲染直接吃 BuildUFPaths 出口的同一份 path —— 看得见=撞得到。
+                // 采样角也必须用碰撞那套（colliderSegments + seam eps），保证逐顶点同源。
+                // BuildUFPaths 内含 v0.4.34 细丝过滤：碰撞删掉的细丝，渲染同步消失，
+                // 不会再出现"红区没了但渲染还在"的不同源问题（v0.4.24 教训）。
+                double ce = CaveConfig.colliderSeamEpsilon;
+                CaveShape.SampleRange(planet, e.from - ce, e.size + 2.0 * ce,
+                    CaveConfig.colliderSegments, out var cTheta, out var cR, out var cCav);
+                var rpaths = CaveShape.BuildUFPaths(cTheta, cR, cCav,
+                    new Vector2(offsetV.x, offsetV.y));
+                statMeshUfMs += segSw.Elapsed.TotalMilliseconds; segSw.Restart();
+                CaveShape.BuildShadowMeshFromPaths(cTheta, cR, rpaths, offsetV, uvC,
+                    out rv, out rt, out rmuv);
+                statMeshTriMs += segSw.Elapsed.TotalMilliseconds; segSw.Restart();
+            }
+            else if (CaveConfig.bulbRenderModel)
+            {
+                // 旧行为：单层=无缝(0.4.1验证)、逐层=保双层但洞口可能漏缝。碰撞始终逐层。
+                if (CaveConfig.shadowRenderSingleLayer)
+                    CaveShape.BuildShadowMeshSingle(planet, theta, rSurf, cavities, offsetV, uvC,
+                        out rv, out rt, out rmuv);
+                else
+                    CaveShape.BuildShadowMesh(planet, theta, rSurf, cavities, offsetV, uvC,
+                        out rv, out rt, out rmuv);
+            }
+            else
+                CaveShape.BuildUpperMesh(planet, theta, rSurf, cavities, offsetV, uvC,
+                    out rv, out rt, out rmuv);
 
             Transform redTf = GetOrCreateChild(chunk.terrainTransform, "CaveRed");
             var mf = redTf.GetComponent<MeshFilter>();
@@ -729,6 +898,68 @@ namespace SFSCave
                     r.sharedMaterial = wall;
             }
 
+            // v0.4.55：SFS 地形把"该 chunk 用哪张地表贴图/biome 色"放在
+            // MaterialPropertyBlock（per-renderer）里，sharedMaterial 本身 mainTexture 为空
+            // （诊断已证实）。CaveRed 只继承 sharedMaterial，没拿到 PropertyBlock，
+            // shader 于是用默认贴图 → 沙滩白。复制地形 renderer 的 block 给 CaveRed，
+            // 才真正与附近原生高度场"共用同一套 2D 纹理"。
+            var srcMrPB = chunk.terrainTransform.GetComponent<MeshRenderer>();
+            var redMrPB = redTf.GetComponent<MeshRenderer>();
+            if (srcMrPB != null && redMrPB != null)
+            {
+                var block = new MaterialPropertyBlock();
+                srcMrPB.GetPropertyBlock(block);
+                redMrPB.SetPropertyBlock(block);
+                if (CaveConfig.uvColorDiag)
+                {
+                    try
+                    {
+                        CaveLog.Info($"[颜色诊断] PropertyBlock: MainTex={block.GetTexture("_MainTex")?.name ?? "-"} " +
+                                     $"PlanetTex={block.GetTexture("_PlanetTexture")?.name ?? "-"} " +
+                                     $"Color={block.GetColor("_Color")}");
+                    }
+                    catch (System.Exception exPb) { CaveLog.Info($"[颜色诊断] PropertyBlock读取失败: {exPb.Message}"); }
+                }
+            }
+
+            // v0.4.54 临时诊断：定位 CaveRed "沙滩白"。
+            // core（地表）与 CaveRed（红区）共用同一个 uvC，若同角度 uv 一致但颜色不同，
+            // 根因就是材质/shader/贴图，不是 UV。
+            if (CaveConfig.uvColorDiag && rv.Length > 0)
+            {
+                var redMr = redTf.GetComponent<MeshRenderer>();
+                var terrainMr = chunk.terrainTransform.GetComponent<MeshRenderer>();
+                string MatDesc(Material m) => m == null ? "NULL"
+                    : $"{m.name}/shader={m.shader?.name}/tex={m.mainTexture?.name}";
+                CaveLog.Info($"[颜色诊断] 地形材质={MatDesc(terrainMr != null ? terrainMr.sharedMaterial : null)}");
+                CaveLog.Info($"[颜色诊断] CaveRed材质={MatDesc(redMr != null ? redMr.sharedMaterial : null)} " +
+                             $"useCaveWall={CaveConfig.useCaveWallMaterial} " +
+                             $"CaveRed uv4={(rmuv.uv4 != null ? rmuv.uv4.Length.ToString() : "NULL")} " +
+                             $"uv5={(rmuv.uv5 != null ? rmuv.uv5.Length.ToString() : "NULL")} " +
+                             $"core uv4={(lmuv.uv4 != null ? lmuv.uv4.Length.ToString() : "NULL")}");
+                // 取 CaveRed 前 3 个顶点，反推角度/半径，打印它实际拿到的 uv/uv2/uv3
+                int lim = System.Math.Min(3, rv.Length);
+                for (int di = 0; di < lim; di++)
+                {
+                    double px = rv[di].x + offsetV.x, py = rv[di].y + offsetV.y;
+                    double th = System.Math.Atan2(py, px);
+                    double rr = System.Math.Sqrt(px * px + py * py);
+                    CaveLog.Info($"[颜色诊断] CaveRed[{di}] θ={th * 180.0 / System.Math.PI:F3}° " +
+                                 $"r-R={rr - planet.Radius:F1}m " +
+                                 $"uv=({rmuv.uv[di].x:F3},{rmuv.uv[di].y:F4}) " +
+                                 $"uv2=({rmuv.uv2[di].x:F3},{rmuv.uv2[di].y:F3}) " +
+                                 $"uv3=({rmuv.uv3[di].x:F3},{rmuv.uv3[di].y:F3})");
+                }
+                // core 地表顶点（k+1 对应 theta[k]）的 uv 作对照：同 chunk、同 uvC
+                if (lmuv.uv != null && lmuv.uv.Length > 1)
+                {
+                    int ci = lmuv.uv.Length - 1;   // 最外圈顶点
+                    CaveLog.Info($"[颜色诊断] Core[{ci}] uv=({lmuv.uv[ci].x:F3},{lmuv.uv[ci].y:F4}) " +
+                                 $"uv2=({lmuv.uv2[ci].x:F3},{lmuv.uv2[ci].y:F3}) " +
+                                 $"uv3=({lmuv.uv3[ci].x:F3},{lmuv.uv3[ci].y:F3})");
+                }
+            }
+
             redTf.gameObject.SetActive(rv.Length > 0);
 
             // 洞穴内部黑底：把空腔铺成黑色，挖过的地方自己就是黑的。
@@ -747,12 +978,21 @@ namespace SFSCave
                 fillMesh.Clear();
                 fillMesh.vertices = fvv;
                 fillMesh.triangles = ftt;
-                fillMesh.RecalculateNormals();
+                // v0.4.47：黑底是纯平面 quad + unlit 材质，法线不参与渲染，跳过可省 5~15%。
+                if (!CaveConfig.skipFillNormals) fillMesh.RecalculateNormals();
                 fillMesh.RecalculateBounds();
 
                 var fillMr = fillTf.GetComponent<MeshRenderer>();
-                if (fillMr != null && fillMr.sharedMaterial != CaveDebugViz.CaveWallMaterial)
-                    fillMr.sharedMaterial = CaveDebugViz.CaveWallMaterial;
+                // 按本 chunk 洞底半径判深度层，取对应岩体贴图暗色材质（v0.4.18）
+                double minCavR = double.MaxValue;
+                for (int ci = 0; ci < cavities.Length; ci++)
+                    if (cavities[ci] != null && cavities[ci].Count > 0 && cavities[ci][0].a < minCavR)
+                        minCavR = cavities[ci][0].a;
+                int wallLayer = minCavR < double.MaxValue
+                    ? CaveGeoTexture.LayerFor(planet, minCavR) : CaveGeoTexture.Crust;
+                var wallMat = CaveDebugViz.CaveWallMaterialFor(planet, wallLayer);
+                if (fillMr != null && wallMat != null && fillMr.sharedMaterial != wallMat)
+                    fillMr.sharedMaterial = wallMat;
                 if (fillMr != null) fillMr.sortingOrder = CaveConfig.terrainSortingOrder - 1;
 
                 fillTf.gameObject.SetActive(fvv.Length > 0);
@@ -762,6 +1002,9 @@ namespace SFSCave
                 fillTf = chunk.terrainTransform.Find("CaveFill");
                 if (fillTf != null) UnityEngine.Object.Destroy(fillTf.gameObject);
             }
+            statMeshUploadMs += segSw.Elapsed.TotalMilliseconds;
+            statVisMeshMs += meshSw.Elapsed.TotalMilliseconds;
+            e.lastAppliedVersion = curVer;
         }
 
         // mesh.Clear() 会把 uv~uv5 全清掉，必须逐张写回。
@@ -775,11 +1018,53 @@ namespace SFSCave
             if (u.uv5 != null) mesh.uv5 = u.uv5;
         }
 
+        // v0.4.58：强制重建视觉（清脏标记），用于运行时切换 uv.y 模式后立刻看效果。
+        public static void ForceRebuildVisual(Planet planet)
+        {
+            foreach (var e in visuals)
+            {
+                if (e.planet != planet) continue;
+                e.lastAppliedVersion = -1;
+                e.modified = true;
+            }
+            RenderVisual(planet);
+        }
+
+        // debug 红区按钮：不重算碰撞，直接用缓存的 lastPaths 刷新可视化。
+        // v0.4.50：强制重建所有碰撞体（清脏标记），用于 debug 切换后重新收集可疑段。
+        public static void ForceRebuildColliders(Planet planet)
+        {
+            foreach (var e in colliders)
+            {
+                if (e.planet != planet) continue;
+                e.lastAppliedVersion = -1;
+                ApplyCollider(e);
+            }
+        }
+
+        public static void RefreshRedViz(Planet planet)
+        {
+            foreach (var e in colliders)
+            {
+                if (e.go == null || e.planet != planet || e.lastPaths == null) continue;
+                CaveDebugViz.UpdateRedViz(e.go, new List<Vector2[]>(e.lastPaths), e.position);
+                // v0.4.50：切换 debug 时同步恢复黄色可疑段标记
+                CaveDebugViz.UpdateSuspectViz(e.go,
+                    e.lastSuspects != null ? new List<CaveShape.SuspectSpur>(e.lastSuspects) : null,
+                    (float)CaveConfig.debugColliderZOffset + 0.01f);
+            }
+        }
+
         // ---------- 物理：原生碰撞体改写成下实体 + 红区自建碰撞体 ----------
         static void ApplyCollider(ColliderEntry e)
         {
             Planet planet = e.planet;
             if (!HasTerrain(planet)) return;
+
+            // v0.4.34 脏标记：碰撞几何只随笔画版本变化，版本没变就不重采样/不 SetPath。
+            // debug 红区按钮走 RefreshRedViz 用 lastPaths 缓存，不受这里跳过影响。
+            int curVer = CaveStore.Version(planet);
+            if (CaveConfig.chunkDirtyEnabled && e.lastAppliedVersion == curVer) return;
 
             // 局部坐标原点【现算】，不能用登记时缓存的 e.position：
             // 原生 Chunk.Position() 会随浮动原点 positionOffset 重摆 transform.position，
@@ -804,10 +1089,31 @@ namespace SFSCave
             // 2) 上覆实体层：红区地壳（topIndex 0）+ 各层悬空岛。
             //    二者都是被空腔隔开的实体，原生碰撞体够不着，必须自建。
             //    挂在原生 Collider 之下 → 自动跟随 positionOffset 浮动原点，无需自己订阅。
-            var paths = CaveShape.BuildUpperPaths(theta, rSurf, cavities, position);
+            var paths = CaveConfig.bulbColliderModel
+                ? CaveShape.BuildShadowPaths(theta, rSurf, cavities, position)
+                : CaveShape.BuildUpperPaths(theta, rSurf, cavities, position);
+
+            // 缓存本块实际发出的 path：debug 红区按钮切换时不重算物理，直接复用同一份几何。
+            e.lastPaths = paths.ToArray();
+
+            // 【临时诊断】BuildUF 全链路：cav 命中角 → 薄段过滤 → UF 域 → path
+            if (CaveConfig.logColliderDetail)
+                CaveLog.Info($"    【UF链】cav角={CaveShape.diagCavAngles}/{theta.Length} " +
+                             $"段={CaveShape.diagSegsRaw}→{CaveShape.diagSegsKept}(薄段滤{CaveShape.diagSegsRaw - CaveShape.diagSegsKept}) " +
+                             $"域={CaveShape.diagGroupsRaw}→{CaveShape.diagGroupsKept}(<3滤) " +
+                             $"path={paths.Count}");
 
             // 可视化：把红区画成实体色块，肉眼确认生成了几块、连不连通
-            CaveDebugViz.UpdateRedViz(e.go, theta, rSurf, cavities, position);
+            CaveDebugViz.UpdateRedViz(e.go, paths, position);
+            // v0.4.50：形态像细丝但宽度超标未切的可疑段 → 黄色标记（按块缓存，切换 debug 时复用）
+            if (CaveConfig.markSuspectSpurs)
+                e.lastSuspects = CaveShape.SuspectSpurs.ToArray();
+            else
+                e.lastSuspects = null;
+            if (CaveConfig.debugDrawColliders)
+                CaveDebugViz.UpdateSuspectViz(e.go,
+                    e.lastSuspects != null ? new List<CaveShape.SuspectSpur>(e.lastSuspects) : null,
+                    (float)CaveConfig.debugColliderZOffset + 0.01f);
 
             // 诊断：区分「这块没洞」「有洞但通地表」「有洞且有悬空实体」
             int cavityPts = 0, layerPts = 0, maxLayers = 0;
@@ -821,17 +1127,42 @@ namespace SFSCave
                     if (CaveShape.TryUpperLayer(rSurf[i], c, ti, minT, out _, out _)) layerPts++;
             }
 
-            // 逐块重建日志降到 Verbose：一条笔画提交要重算好几块，Info 会刷屏还拖 GC
-            CaveLog.Verbose($"碰撞体重建 [{planet.codeName}]：{theta.Length} 采样，" +
-                         $"含空腔 {cavityPts} 点，最多 {maxLayers} 层空腔，实体层 {layerPts} 个 → 自建碰撞体 {paths.Count} 块" +
-                         (cavityPts > 0 && layerPts == 0 ? "  ← 有洞但上方无实体：洞通到地表，符合预期" : "") +
-                         (cavityPts == 0 ? "  ← 这块碰撞体覆盖的角域里没有洞" : ""));
+            // 写入本块诊断数据，供面板汇总读取（不受日志开关影响）
+            e.redPathCount = paths.Count;
+            e.sampleCount = theta.Length;
+            e.cavityPoints = cavityPts;
+            e.layerCount = layerPts;
+
+            // 逐块重建日志：默认 Verbose 不刷屏；logColliderDetail 打开后逐块打全量。
+            // 角度范围 + path 数是诊断 U 形中心接缝的关键 —— 一眼看出哪块被切了几段。
+            double fromDeg = e.from * 360.0;
+            double sizeDeg = e.size * 360.0;
+            if (CaveConfig.logColliderDetail)
+            {
+                CaveLog.Info($"[碰撞块] {planet.codeName} 角域[{fromDeg:F3}°..{(fromDeg + sizeDeg):F3}°] " +
+                    $"宽 {sizeDeg:F3}° | 采样 {theta.Length} | 空腔点 {cavityPts}/{theta.Length} | " +
+                    $"最多 {maxLayers} 层 | 实体层 {layerPts} | 自建 path {paths.Count}" +
+                    (paths.Count > 1 ? "  ← 多块：U 形/闭合圈在此角域被切断" : "") +
+                    (cavityPts > 0 && layerPts == 0 ? "  ← 洞通地表，无顶板" : "") +
+                    (cavityPts == 0 ? "  ← 本块无洞" : ""));
+                // 每条 path 的顶点数也打出来：细长 path（顶点少但跨角大）是接缝可疑点
+                for (int pi = 0; pi < paths.Count; pi++)
+                    CaveLog.Info($"    path[{pi}]: {paths[pi].Length} 顶点");
+            }
+            else
+            {
+                CaveLog.Verbose($"碰撞体重建 [{planet.codeName}]：{theta.Length} 采样，" +
+                             $"含空腔 {cavityPts} 点，最多 {maxLayers} 层空腔，实体层 {layerPts} 个 → 自建碰撞体 {paths.Count} 块" +
+                             (cavityPts > 0 && layerPts == 0 ? "  ← 有洞但上方无实体：洞通到地表，符合预期" : "") +
+                             (cavityPts == 0 ? "  ← 这块碰撞体覆盖的角域里没有洞" : ""));
+            }
 
             Transform redTf = e.go.transform.Find("CaveRedCollider");
 
             if (paths.Count == 0)
             {
                 if (redTf != null) UnityEngine.Object.Destroy(redTf.gameObject);
+                e.lastAppliedVersion = curVer;
                 return;
             }
 
@@ -854,6 +1185,7 @@ namespace SFSCave
                 var rb = redTf.gameObject.AddComponent<Rigidbody2D>();
                 rb.bodyType = RigidbodyType2D.Kinematic;
             }
+            e.lastAppliedVersion = curVer;
         }
 
         // ---------- 工具 ----------
