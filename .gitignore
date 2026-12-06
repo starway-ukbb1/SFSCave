@@ -7,3 +7,6 @@ lib/
 *.bak*
 # 源码备份目录（整目录快照，不入库）
 SFSCave_bak_*/
+# 内部开发文档（交接/逐版根因/备份链，仅本地保留，不公开）
+HANDOFF.md
+tools/FINDINGS.md
