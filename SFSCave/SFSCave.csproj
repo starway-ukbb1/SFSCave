@@ -14,6 +14,9 @@
     <Compile Include="*.cs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../CaveGeom/CaveGeom.csproj" />
+  </ItemGroup>
+  <ItemGroup>
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\Assembly-CSharp.dll</HintPath>
     </Reference>
@@ -23,15 +26,12 @@
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
     </Reference>
-    <!-- PolygonCollider2D / Rigidbody2D / RigidbodyType2D 在这个模块里，不在 CoreModule -->
     <Reference Include="UnityEngine.Physics2DModule">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.Physics2DModule.dll</HintPath>
     </Reference>
     <Reference Include="0Harmony">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\0Harmony.dll</HintPath>
     </Reference>
-    <!-- ModLoader 命名空间在 Assembly-CSharp.dll 里，游戏目录没有独立的 ModLoader.dll -->
-    <!-- 笔刷反馈图形：Canvas 在 UIModule，Image 在 UnityEngine.UI，旧版 Input 在 InputLegacyModule -->
     <Reference Include="UnityEngine.UIModule">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.UIModule.dll</HintPath>
     </Reference>
@@ -40,10 +40,6 @@
     </Reference>
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
-    </Reference>
-    <!-- 屏幕左上角耗时叠加：GUI / GUIContent 在 IMGUIModule -->
-    <Reference Include="UnityEngine.IMGUIModule">
-      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
   </ItemGroup>
 </Project>

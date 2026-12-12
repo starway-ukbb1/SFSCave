@@ -22,6 +22,10 @@ namespace SFSCave
 
         public static readonly string[] LayerNames = { "地壳", "地幔", "地核" };
 
+        // 供剖面视图复用分层比例（v0.5.1）
+        public static void FractionsPublic(Planet planet, out double crustFrac, out double coreFrac)
+            => Fractions(planet, out crustFrac, out coreFrac);
+
         // 由行星半径（游戏单位，米）算出分层比例。
         // Rreal：折算回真实半径（公里）
         static void Fractions(Planet planet, out double crustFrac, out double coreFrac)
@@ -66,7 +70,7 @@ namespace SFSCave
             string key = planet.codeName + "#" + layer;
             if (cache.TryGetValue(key, out var t) && t != null) return t;
 
-            int size = CaveConfig.geoTextureSize;
+            int size = 256; // 移植自旧 mod CaveConfig.geoTextureSize
             if (size < 32) size = 32;
 
             Texture2D tex = Make(layer, size, planet.codeName.GetHashCode() ^ (layer * 7919), planet);

@@ -1,0 +1,169 @@
+using System;
+using System.Reflection;
+using HarmonyLib;
+using SFS.WorldBase;
+using UnityEngine;
+
+namespace SFSCave
+{
+    // Entry point. Registers Harmony patches by reflection (no compile-time access needed
+    // for nested/private game types). Geometry core lives in CaveGeom (pure, zero-dependency).
+    public class Main : ModLoader.Mod
+    {
+        const string Asm = ", Assembly-CSharp";
+
+        static Main()
+        {
+            try
+            {
+                var harmony = new Harmony("com.sfsCave.reboot.mod");
+                // P1' 已停用：GetTerrainPoints 的 out height[] 在 return 前已被消费成 points，
+                // postfix 改写无效（静态证明，见 JAGGED_INVESTIGATION/P1 章节）。
+                // 高度场改由 P1（Chunk ctor postfix 直接改 PolygonCollider2D.points）落地。
+                // PatchGetTerrainPoints(harmony);
+                PatchColliderChunk(harmony);   // P1（真正生效的高度场落地）
+                PatchDrag(harmony);            // P3
+                PatchTerrainHeight(harmony);   // P5
+                PatchIsInsideTerrain(harmony); // P4 (framework; falls through)
+                PatchWaterRocket(harmony);     // P6: 洞内不算水（海下洞）
+                SpawnBrush();
+                Debug.Log("[SFSCave] reboot loaded: union-based wall edges + D1/D2/D3/D4.");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        // P1': TerrainModule.GetTerrainPoints(double,double,int,bool,bool,Planet,out Double2,out double[],out double[])
+        // postfix 仅 forCollider==true 时把 height[i] 改成 首墙半径-R，让原生 collider 按绿线造；
+        // 视觉走 forCollider:false 不受影响。这是"绿线=collider"落地的关键挂点（新版规格 §0.0a）。
+        static void PatchGetTerrainPoints(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.PlanetModules.TerrainModule, Assembly-CSharp");
+                if (t == null) { Warn("TerrainModule 未找到，P1' 跳过"); return; }
+                MethodInfo m = null;
+                foreach (var mi in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (mi.Name != "GetTerrainPoints") continue;
+                    var ps = mi.GetParameters();
+                    if (ps.Length == 9 && ps[4].ParameterType == typeof(bool)) { m = mi; break; } // forCollider 在第5位
+                }
+                if (m == null) { Warn("GetTerrainPoints 签名未匹配，P1' 跳过"); return; }
+                var pm = M("GetTerrainPointsPostfix");
+                if (pm == null) { Warn("GetTerrainPointsPostfix 未找到"); return; }
+                h.Patch(m, postfix: pm);
+                Debug.Log("[SFSCave] P1' 已挂 GetTerrainPoints（collider 按首墙半径造）");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static void PatchColliderChunk(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.Terrain.TerrainColliderManager+Chunk" + Asm);
+                if (t == null) { Warn("TerrainColliderManager+Chunk not found; physics injection skipped."); return; }
+                ConstructorInfo ctor = null;
+                foreach (var c in t.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    var p = c.GetParameters();
+                    if (p.Length == 4 && p[0].ParameterType == typeof(double) && p[1].ParameterType == typeof(double)
+                        && p[2].ParameterType == typeof(Planet) && p[3].ParameterType == typeof(Transform))
+                    { ctor = c; break; }
+                }
+                if (ctor == null) { Warn("Chunk ctor signature not found."); return; }
+                var pm = M("ColliderPostfix");
+                if (pm == null) { Warn("ColliderPostfix method not found."); return; }
+                h.Patch(ctor, postfix: pm);
+                Debug.Log("[SFSCave] P1 patch 已注册到 " + ctor.DeclaringType.FullName + ".ctor");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static void PatchDrag(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.PlayerController" + Asm);
+                if (t == null) { Warn("PlayerController not found."); return; }
+                var m = AccessTools.Method(t, "OnDrag");
+                if (m == null) { Warn("PlayerController.OnDrag not found."); return; }
+                h.Patch(m, prefix: M("DragPrefix"));
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static void PatchTerrainHeight(Harmony h)
+        {
+            try
+            {
+                var t = typeof(Planet);
+                MethodInfo m = null;
+                foreach (var mi in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (mi.Name != "GetTerrainHeightAtAngles") continue;
+                    var p = mi.GetParameters();
+                    if (p.Length == 2 && p[0].ParameterType == typeof(double[]) && p[1].ParameterType == typeof(bool))
+                    { m = mi; break; }
+                }
+                if (m == null) { Warn("Planet.GetTerrainHeightAtAngles not found."); return; }
+                h.Patch(m, postfix: M("TerrainHeightPostfix"));
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static void PatchIsInsideTerrain(Harmony h)
+        {
+            try
+            {
+                var t = typeof(Planet);
+                var m = AccessTools.Method(t, "IsInsideTerrain", new Type[] { typeof(Double2), typeof(double), typeof(bool) });
+                if (m == null) return;
+                h.Patch(m, prefix: M("IsInsideTerrainPrefix"));
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        // P6: SFS.World.Drag.Water_Rocket.FixedUpdate prefix — 洞腔内跳过水物理。
+        static void PatchWaterRocket(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.Drag.Water_Rocket" + Asm);
+                if (t == null) { Warn("Water_Rocket 未找到，P6 跳过"); return; }
+                var m = AccessTools.Method(t, "FixedUpdate");
+                if (m == null) { Warn("Water_Rocket.FixedUpdate 未找到"); return; }
+                h.Patch(m, prefix: M("WaterRocketPrefix"));
+                Debug.Log("[SFSCave] P6 patch 已注册到 Water_Rocket.FixedUpdate");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static void SpawnBrush()
+        {
+            try
+            {
+                var go = new GameObject("SFSCave.Brush");
+                UnityEngine.Object.DontDestroyOnLoad(go);
+                go.AddComponent<CaveBrush>();
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        static HarmonyMethod M(string name)
+        {
+            var mi = typeof(CavePatch).GetMethod(name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            return mi == null ? null : new HarmonyMethod(mi);
+        }
+
+        static void Warn(string msg) { Debug.LogWarning("[SFSCave] " + msg); }
+
+        public override string ModNameID => "SFSCaveReboot";
+        public override string DisplayName => "SFS Cave (Reboot)";
+        public override string Author => "independent";
+        public override string ModVersion => "1.0.0";
+        public override string MinimumGameVersionNecessary => "1.0";
+        public override string Description =>
+            "Union-based capsule wall edges: strokes are cavities, light stops at first wall, D3 one-way full-custom switch.";
+    }
+}

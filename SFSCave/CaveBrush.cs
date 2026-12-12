@@ -1,0 +1,313 @@
+using System;
+using System.Collections.Generic;
+using SFS.World;
+using SFS.WorldBase;
+using UnityEngine;
+using UnityEngine.UI;
+using CaveGeom;
+
+namespace SFSCave
+{
+    // F8 同款屏幕固定像素笔刷（移植旧 mod CaveBrush）。
+    //   F8 开关挖掘模式 → 屏幕圆环（闲置黄/挖掘红）→ 按住左键开挖 → 松手 commit + 重建描边。
+    //   屏幕像素半径换算世界半厚度（整笔固定）；插值补点保证胶囊连续。
+    // 坐标链：鼠标屏幕点 → 相机射线 → z=0 平面 → 减去行星中心(渲染帧) → 行星本地坐标(米)。
+    public class CaveBrush : MonoBehaviour
+    {
+        // ---- 配置（与旧 mod 一致）----
+        const KeyCode ToggleKey = KeyCode.F8;
+        const float BrushPixelRadius = 28f;
+        static readonly Color ColorIdle = new Color(1f, 0.85f, 0.2f, 0.85f);
+        static readonly Color ColorDig = new Color(1f, 0.25f, 0.15f, 0.95f);
+        const float MinPixelStep = 8f;
+        const double InterpRatio = 0.8;     // 补点间距 / 半厚
+        const int InterpMaxPoints = 64;
+        const double MinHalfThickness = 2.0;
+        const double MaxHalfThickness = 5000.0;
+
+        Canvas canvas;
+        RectTransform brushRect;
+        Image brushImage;
+        Sprite ringSprite;
+
+        bool active;
+        bool wasDown;
+        Planet planet;
+        double strokeHalfThickness;
+        Vector2 lastScreen;
+
+        GameObject vizRoot;
+        int vizVersion = -1;
+        Planet oceanPlanet; // 上次重建水体的行星（换星球时重建）
+
+        // 挖掘模式开启时屏蔽相机拖拽平移。
+        public static bool SuppressPan;
+
+        void Update()
+        {
+            try { Tick(); }
+            catch (Exception e) { Debug.LogWarning("[SFSCave] CaveBrush.Tick: " + e.Message); }
+        }
+
+        void Tick()
+        {
+            if (!CaveState.enabled) { SetVisible(false); return; }
+
+            var view = WorldView.main != null ? WorldView.main.ViewLocation : null;
+            planet = view != null ? view.planet : null;
+            if (planet == null) { SetVisible(false); return; }
+
+            // 彩色轨迹：容器跟随行星中心，笔画变化时重建（纯视觉层）
+            if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
+            CaveStrokeViz.Follow(vizRoot, planet);
+            // ★ 全周常驻描边容器每帧跟随行星中心：洞壁碰撞不依赖 chunk 加载。
+            CaveBuilder.FollowEdgeRoot(planet);
+            // 海洋水体：每帧跟随中心 + 地下模式显隐；换星球时清缓存（Tick 内部按玩家窗口重建）。
+            if (planet != oceanPlanet) { oceanPlanet = planet; CaveOcean.Clear(); }
+            CaveOcean.Tick(planet);
+            // 地下地层材质：进地下换分层贴图，出地表恢复原图（边沿切换）。
+            CaveStrata.Tick(planet);
+
+            // F8 切换挖掘模式
+            if (Input.GetKeyDown(ToggleKey))
+            {
+                active = !active;
+                SuppressPan = active;
+                CaveState.suppressPan = SuppressPan;
+                if (!active) AbortStroke();
+                Debug.Log("[SFSCave] 挖掘模式: " + (active ? "开（左键开挖）" : "关"));
+            }
+            // F9 切换 collider debug（画真实碰撞几何，对比笔迹对位）
+            if (Input.GetKeyDown(KeyCode.F9))
+            {
+                CaveDebug.Enabled = !CaveDebug.Enabled;
+                if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
+                CaveStrokeViz.Follow(vizRoot, planet);
+                if (CaveDebug.Enabled)
+                {
+                    CaveBuilder.CollectColliderGeometry(planet, out var core, out var aux, out var bridges);
+                    CaveDebug.Rebuild(vizRoot, core, aux, bridges);
+                    Debug.Log($"[SFSCave] collider debug 开: core线={core.Count} aux线={aux.Count} chunk数={CaveState.Chunks(planet).Count}");
+                }
+                else CaveDebug.Clear(vizRoot);
+            }
+            if (!active) { SetVisible(false); RebuildVizIfNeeded(); return; }
+
+            Camera cam = Camera.main;
+            if (cam == null) { SetVisible(false); return; }
+            EnsureUI();
+            SetVisible(true);
+
+            Vector3 mouse = Input.mousePosition;
+            bool hit = ScreenToPlanetLocal(cam, mouse, planet, out Vector2 local, out Vector2 center, out float rayDist);
+            if (hit) PlaceRing(cam, mouse, center, local);
+            else brushRect.position = mouse;
+
+            bool down = Input.GetMouseButton(0);
+            if (down)
+            {
+                brushImage.color = ColorDig;
+                if (!wasDown) BeginStroke();
+                if (hit)
+                {
+                    if (CaveState.PendingCount(planet) == 0)
+                        strokeHalfThickness = ComputeHalfThickness(cam, rayDist);
+                    AddPoint(local, mouse);
+                }
+            }
+            else
+            {
+                brushImage.color = ColorIdle;
+                if (wasDown) EndStroke();
+            }
+            wasDown = down;
+            RebuildVizIfNeeded();
+        }
+
+        int debugChunkSig = -1; // 上次 debug 线对应的 chunk 集合签名
+
+        void RebuildVizIfNeeded()
+        {
+            if (planet == null || vizRoot == null) return;
+            int v = CaveState.Version(planet);
+            if (v != vizVersion)
+            {
+                CaveStrokeViz.Rebuild(vizRoot, planet, CaveState.AllActive(planet));
+                vizVersion = v;
+            }
+            // debug 线跟随动态 chunk：玩家移动时游戏增删 collider chunk，新 chunk 有物理却没线。
+            // 检测 chunk 集合变化就重建 F9 线框（数量 + 所有 go 的 hash 累加，轻量）。
+            if (CaveDebug.Enabled)
+            {
+                int sig = 0;
+                var chunks = CaveState.Chunks(planet);
+                foreach (var ck in chunks) sig = unchecked(sig * 31 + (ck.go == null ? 0 : ck.go.GetInstanceID()));
+                if (sig != debugChunkSig || v != vizVersion)
+                {
+                    CaveBuilder.CollectColliderGeometry(planet, out var core, out var aux, out var bridges);
+                    CaveDebug.Rebuild(vizRoot, core, aux, bridges);
+                    debugChunkSig = sig;
+                }
+            }
+            else debugChunkSig = -1;
+        }
+
+        // ---- 坐标换算 ----
+        static bool ScreenToPlanetLocal(Camera cam, Vector3 screen, Planet planet,
+            out Vector2 local, out Vector2 center, out float distToPlane)
+        {
+            local = Vector2.zero; center = Vector2.zero; distToPlane = 0f;
+            Ray ray = cam.ScreenPointToRay(screen);
+            var plane = new Plane(Vector3.forward, 0f);
+            if (!plane.Raycast(ray, out float dist)) return false;
+            distToPlane = dist;
+            Vector3 world = ray.GetPoint(dist);
+            if (!TryGetPlanetCenter(planet, out center)) return false;
+            local = new Vector2(world.x, world.y) - center;
+            return true;
+        }
+
+        // 当前行星中心（渲染帧坐标），必须与相机射线交点【同帧】。
+        // positionOffset 由 ViewLocation.position 驱动，是相对"当前观察行星"的偏移，非日心基准。
+        // 当前行星中心 = ToLocalPosition(default) = -positionOffset。
+        // 用 GetSolarSystemPosition() 会把日心值(≈1e9)减相对偏移 → 荒谬值（实测 74 亿米）。
+        static bool TryGetPlanetCenter(Planet planet, out Vector2 center)
+        {
+            center = Vector2.zero;
+            try
+            {
+                if (WorldView.main == null) return false;
+                center = WorldView.ToLocalPosition(default(Double2));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        void PlaceRing(Camera cam, Vector3 mouse, Vector2 center, Vector2 local)
+        {
+            Vector3 world = new Vector3(center.x + local.x, center.y + local.y, 0f);
+            Vector3 sp = cam.WorldToScreenPoint(world);
+            brushRect.position = sp.z <= 0f ? mouse : sp;
+        }
+
+        static double ComputeHalfThickness(Camera cam, float distToPlane)
+        {
+            float wpp = cam.orthographic
+                ? 2f * cam.orthographicSize / Screen.height
+                : 2f * distToPlane * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad) / Screen.height;
+            double t = BrushPixelRadius * wpp;
+            return Math.Max(MinHalfThickness, Math.Min(MaxHalfThickness, t));
+        }
+
+        // ---- 笔画采集 ----
+        void BeginStroke()
+        {
+            strokeHalfThickness = 0;
+            CaveState.CancelStroke(planet);
+        }
+
+        void AddPoint(Vector2 local, Vector3 screen)
+        {
+            int before = CaveState.PendingCount(planet);
+            if (before > 0)
+            {
+                float pix = new Vector2(screen.x - lastScreen.x, screen.y - lastScreen.y).magnitude;
+                if (pix < MinPixelStep) return;
+
+                // 插值补点：两点间按 <= ratio*hw 插，保证胶囊重叠连续
+                double hw = strokeHalfThickness > 0 ? strokeHalfThickness : Config.halfThickness;
+                double wantStep = InterpRatio * hw;
+                var pend = CaveState.PendingLast(planet);
+                if (pend.HasValue && wantStep > 0)
+                {
+                    double gap = Math.Sqrt((local.x - pend.Value.x) * (local.x - pend.Value.x) + (local.y - pend.Value.y) * (local.y - pend.Value.y));
+                    if (gap > wantStep)
+                    {
+                        int steps = (int)Math.Ceiling(gap / wantStep);
+                        if (steps > InterpMaxPoints) steps = InterpMaxPoints;
+                        for (int i = 1; i < steps; i++)
+                            CaveState.AppendRaw(planet, new Vec2(
+                                pend.Value.x + (local.x - pend.Value.x) * i / steps,
+                                pend.Value.y + (local.y - pend.Value.y) * i / steps));
+                    }
+                }
+            }
+            if (before == 0) CaveState.BeginStroke(planet, new Vec2(local.x, local.y), strokeHalfThickness);
+            else CaveState.AppendRaw(planet, new Vec2(local.x, local.y));
+            lastScreen = new Vector2(screen.x, screen.y);
+        }
+
+        void EndStroke()
+        {
+            int pts = CaveState.PendingCount(planet);
+            var last = CaveState.PendingLast(planet);
+            string depthInfo = "n/a";
+            if (last.HasValue && planet != null)
+            {
+                double th = Math.Atan2(last.Value.y, last.Value.x);
+                try
+                {
+                    double rs = planet.Radius + planet.GetTerrainHeightAtAngles(new double[] { th }, false)[0];
+                    depthInfo = $"r={last.Value.x:F0},{last.Value.y:F0} mag={Math.Sqrt(last.Value.x * last.Value.x + last.Value.y * last.Value.y):F0} 地表={rs:F0} 深度={rs - Math.Sqrt(last.Value.x * last.Value.x + last.Value.y * last.Value.y):F0}";
+                }
+                catch (Exception e) { depthInfo = "取地表失败:" + e.Message; }
+            }
+            string centerInfo = "中心取不到";
+            if (TryGetPlanetCenter(planet, out var cc)) centerInfo = $"中心=({cc.x:F0},{cc.y:F0}) mag={Math.Sqrt(cc.x * cc.x + cc.y * cc.y):F0}";
+            Debug.Log($"[SFSCave] 收笔: {pts}点 hw={strokeHalfThickness:F1}m {depthInfo} {centerInfo} 累计笔={CaveState.Strokes(planet).Count}");
+            CaveState.CommitStroke(planet);
+            CaveBuilder.Rebuild(planet); // pointerup 一次性重建（并集已缓存到 CachedWalls）
+            // ★ 收笔后把预览刷新为【底层并集结果】：端帽是轮廓一部分、天然完整，且与碰撞同源。
+            if (vizRoot != null) CaveStrokeViz.RebuildFromUnion(vizRoot, planet);
+            if (CaveDebug.Enabled && vizRoot != null)
+            {
+                CaveBuilder.CollectColliderGeometry(planet, out var core2, out var aux2, out var bridges2);
+                CaveDebug.Rebuild(vizRoot, core2, aux2, bridges2);
+            }
+            // 设成当前版本：下一帧 RebuildVizIfNeeded 不再用逐笔扩带覆盖并集预览。
+            vizVersion = CaveState.Version(planet);
+        }
+
+        void AbortStroke() { CaveState.CancelStroke(planet); vizVersion = -1; }
+
+        // ---- 屏幕空间圆环 UI ----
+        void EnsureUI()
+        {
+            if (canvas != null) return;
+            if (ringSprite == null) ringSprite = MakeRingSprite(64, 5);
+            var canvasGo = new GameObject("SFSCave.BrushCanvas");
+            canvasGo.transform.SetParent(transform, false);
+            canvas = canvasGo.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.sortingOrder = 32767;
+            var imgGo = new GameObject("BrushRing");
+            imgGo.transform.SetParent(canvasGo.transform, false);
+            brushImage = imgGo.AddComponent<Image>();
+            brushImage.sprite = ringSprite;
+            brushImage.raycastTarget = false;
+            brushImage.color = ColorIdle;
+            brushRect = imgGo.GetComponent<RectTransform>();
+            brushRect.anchorMin = Vector2.zero;
+            brushRect.anchorMax = Vector2.zero;
+            brushRect.pivot = new Vector2(0.5f, 0.5f);
+            brushRect.sizeDelta = new Vector2(BrushPixelRadius * 2f, BrushPixelRadius * 2f);
+        }
+
+        void SetVisible(bool v) { if (canvas != null && canvas.gameObject.activeSelf != v) canvas.gameObject.SetActive(v); }
+
+        static Sprite MakeRingSprite(int size, int thickness)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            var px = new Color32[size * size];
+            float c = (size - 1) * 0.5f, inner = c - thickness;
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = x - c, dy = y - c, d = Mathf.Sqrt(dx * dx + dy * dy);
+                    px[y * size + x] = new Color32(255, 255, 255, (byte)(d <= c && d >= inner ? 255 : 0));
+                }
+            tex.SetPixels32(px); tex.Apply();
+            return Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f));
+        }
+    }
+}
