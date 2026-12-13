@@ -1,6 +1,6 @@
 # SFSCave
 
-可挖穿的地下洞穴 mod for Spaceflight Simulator 1.7。这是从零重写的全新底层，非旧版修补丁。
+可挖穿的地下洞穴 mod for Spaceflight Simulator 1.7。
 
 > 旧版 v0.4.60 的完整源码仍保留在 git 历史中（commit `c11c736`），可随时检出。
 
