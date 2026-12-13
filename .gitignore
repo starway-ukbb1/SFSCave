@@ -1,12 +1,3 @@
 # 编译产物
 bin/
 obj/
-# 游戏本体与第三方 DLL（版权不属本仓库，绝不入库）
-lib/
-# 备份文件
-*.bak*
-# 源码备份目录（整目录快照，不入库）
-SFSCave_bak_*/
-# 仅本地使用的开发文档
-HANDOFF.md
-tools/FINDINGS.md
