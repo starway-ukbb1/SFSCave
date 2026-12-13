@@ -1,43 +1,42 @@
-# SFSCave 全新底层 · 本次更新（2026-12-12 ~ 12-13）
+# SFSCave 更新记录
 
-> 从 ARCH_SPEC 沙盒落地为可玩的新一代洞穴 mod。核心：可挖穿的地下洞穴 + 全周常驻洞壁碰撞 + 原生精确地表 + 海洋水体剖面 + 笔画轨迹并集预览。
+## 全新底层（2026-12-12 ~ 12-13）
 
-## 一、底层架构（全新，非旧 mod 修补丁）
+从零重写的洞穴 mod，不是旧版的修补丁。
 
-- **CaveGeom 几何库**（独立项目）：胶囊轮廓（`CapsuleEnvelope`）→ 多边形并集（`PolygonClipping`）→ 地表裁剪（`ClipChainToSurface`）→ 首墙查询（`FirstWallRadius`）。移植自规格沙盒，C# 实现。
-- **高度场同源判据**：`SurfFn` 直接调游戏 `Planet.GetTerrainHeightAtAngle(θ, false)` + 量化缓存，**弃用自建插值表**（4096 表在海岸线误差近 2km，是之前洞/补偿弧错位的根因）。clamp:false 不受 P5 hook 污染。
-- **P1/P5 挂点**：P1 chunk 构造 postfix 改写 `PolygonCollider2D.points` 地表点（高度场真正落地）；P5 `GetTerrainHeightAtAngles` postfix 只在 `clamp:true` 且真洞区压低，保护海洋入水/接地。
-- **全周常驻描边**：自建洞壁 collider 脱离 chunk、全周常驻容器（`DontDestroyOnLoad`），火箭高速不失效；每段独立实心矩形 `PolygonCollider2D`（单向岩石侧加厚），不用 CompositeCollider（会随 chunk 切换丢失）。
+### 洞穴与碰撞
 
-## 二、洞穴物理与碰撞
+- 独立几何库 `CaveGeom`：胶囊轮廓 → 多边形并集 → 地表裁剪 → 首墙查询。
+- 地表高度直接取游戏 `Planet.GetTerrainHeightAtAngle(θ, false)`，不使用自建插值表；海洋区与无洞区保留原生精确地形。
+- 洞壁碰撞为全周常驻的独立矩形碰撞体，脱离按需加载的 chunk，高速飞行不穿模。
+- 岩石侧外扩会裁剪到原生地表以内，避免薄悬空岛上方出现突起。
+- 闭合环统一采用右法线，开链用笔迹胶囊探针选取岩石侧法线，竖井不会退化成零厚碰撞刀片。
+- 原生 collider 只在真实洞口区域改写地表点；撤销时无洞点恢复原值，可完整回退。
 
-- 独立实心矩形段 + 单向加厚（洞腔侧保持不变，岩石侧外扩），规避零厚度 EdgeCollider 高速插入卡墙；AABB 预筛防止侵入相邻洞腔。
-- 原生 collider 地表点按首墙半径压低（只压真洞区），无洞海洋区保留游戏原始精确地形，海底碰撞不被插值污染。
+### 海洋水体
 
-## 三、海洋水体（本次攻关重点）
+- 地下模式显示从海平面到海底的水体剖面，判据为原生地形高度 `h < 0`。
+- 玩家角度 ±8° 窗口内按 4m/点采样，海岸线贴合真实地形。
+- 进洞时隐藏原生水面薄片，出洞恢复。
+- 洞腔内跳过游戏的水物理，海底隧道不会误判为水中。
 
-- **CaveOcean**：地下模式显示海洋剖面水体，从海平面 R 填到真实海底。
-- 判据 `h<0`（与游戏真实下压结果、旧 mod、实机 CSV 逐点同源），采样 4m/点、玩家角度 ±8° 窗口低频重建（旧 mod 按 chunk 的等价实现）。
-- 修复历程（关键教训）：oceanMask 判据比真实 h<0 多判 **0.8%（24/2880）浅滩点** → 水带爬上岸；全周 2880 点 = 687m/点 → 海岸线拉成几百米斜坡。两者都修正后水带贴合真实海岸。
+### 笔画与面板
 
-## 四、笔画轨迹预览
+- 可拖动自绘面板：上排 撤销 / 重做 / 清空，下排 挖掘开关 / 碰撞线显示。
+- 笔画轨迹为纯黑不透明单网格，首尾为几何半圆端帽，转折处用斜接避免重叠。
+- F9 / 面板开关碰撞线显示：青色洞壁、黄色补偿弧、品红原生高度场、橙色外扩后的实体碰撞带。
+- 挖掘模式屏蔽相机拖拽；左键拖动挖洞。
 
-- 拖笔刷时逐笔扩带实时预览（0.24ms/帧）；**收笔后刷新为底层并集结果**（`RebuildFromUnion` + 耳切三角化），端帽是并集轮廓一部分、天然完整，与碰撞同源。
-- 端帽绕序修复（Cull Off + Z 提前），轨迹深度去重（ZTest=Less/ZWrite=On）防交叉处 alpha 累积。
+### 存档与撤销
 
-## 五、取舍与清理
+- 收笔自动存档，按行星 `codeName` 分文件保存在 `persistentDataPath/SFSCave/`。
+- 换星球自动读取对应存档。
+- 撤销前检查火箭位置；若撤销会填埋火箭则拒绝并提示。
+- 被撤销的笔画可以重做。
 
-- **地层材质切换（地质图）已停用**：用户决定不换地下贴图，进地下保留游戏原生地表（岸线/海底色原样）。`CaveStrata` 简化为空壳。
-- P6 海下洞：洞腔内跳过水物理（spine≤hw 判据），`_verify --uwcave` 验证。
-- 发布版已清理全部 F6/F7 诊断开关与 PERF/OCEAN 埋点日志。
+### 发布内容
 
-## 六、验证
-
-- `_verify/` 30+ 验证脚本（shape/seam/bridge/field/clip/uwcave/oshape/solidband/shift 等），基线 9/9 通过。
-- 性能实测：拖笔刷轨迹重建 avg 0.24ms / max 3.76ms；收笔并集+高度场+collider 稳定 9~17ms（1~2笔）。
-
-## 交付物
-
-- `SFSCave/`（mod 源码，netstandard2.1）+ `CaveGeom/`（几何库）
-- 编译产物 `SFSCave.dll` + `CaveGeom.dll`
-- `_verify/`（离线验证脚本）、`HANDOFF.md`（完整交接与调试记录）
+- `SFSCave/`：mod 源码。
+- `CaveGeom/`：几何库源码。
+- `dist/`：预编译 `SFSCave.dll` 与 `CaveGeom.dll`。
+- 目标游戏：Spaceflight Simulator 1.7；依赖 Harmony 与 Unity Mod Loader。

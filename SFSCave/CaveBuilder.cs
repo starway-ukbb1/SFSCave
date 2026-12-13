@@ -16,12 +16,7 @@ namespace SFSCave
     // then offset to the chunk's floating-origin frame before SetPoints (float).
     static class CaveBuilder
     {
-        // ★ 根本方案：不再自己建表插值（那是对游戏分段线性地形的二次插值，必然丢拐点/抹平窄特征，
-        //   海岸线处 4096 表误差可达数百米~近2km，"给洞吃了"+"补偿弧陷入地表"的根因）。
-        //   直接用游戏原生 GetTerrainHeightAtAngle(th, clamp:false)——它对任意角度返回地形折线上的
-        //   精确值（内部 heightmap 分段线性 Evaluate + 海洋下压），零插值误差。
-        //   clamp:false 不受 P5 hook（只 hook clamp:true），拿到的是未污染真实地表。
-        //   SurfFn 是同步委托，故把当前 Planet 捕获进闭包；加小缓存摊薄重复角度开销。
+
         static double surfR;
         static string surfKey;
         static Func<double, double> nativeHeight; // 捕获 planet 的精确高度函数: th -> R+h(th)
@@ -73,9 +68,6 @@ namespace SFSCave
             return CaveGeom.CaveGeometry.FirstWallRadius(th, walls, surfR);
         }
 
-        // ★ 同源判定：该角度是否真被洞压低。fw=FirstWallRadius 无洞时直接返回 Rsurf（同一
-        //   SurfFn provider），差严格为0——不像 CachedHeight 的 180 点二次插值有 ~8m 误差。
-        //   P5/P1 用它保护海洋/无洞区。out fw 供调用方复用，避免重复求交。
         public static bool IsHollowAngle(Planet p, double th, List<Chain> walls, double R, out double fw)
         {
             fw = CaveGeometry.FirstWallRadius(th, walls, R);
@@ -148,6 +140,23 @@ namespace SFSCave
 
         static double Norm(double a) { a %= CaveGeometry.TAU; return a < 0 ? a + CaveGeometry.TAU : a; }
 
+        // 增量登记单个新建 chunk。地形碰撞块在飞行中频繁构造，绝不能为此跑全量 Rebuild。
+        // 角域推导与 DiscoverChunks 同源：points[1..11] 是 11 个地表点，gap×11 = 块角宽。
+        public static void RegisterChunk(Planet p, GameObject go, PolygonCollider2D native, double px, double py)
+        {
+            if (p == null || go == null || native == null || native.points == null || native.points.Length < 12) return;
+            var known = CaveState.Chunks(p);
+            foreach (var e in known) if (e.go == go) return;
+            var pts = native.points;
+            double a1 = Math.Atan2(pts[1].y + py, pts[1].x + px);
+            double a11 = Math.Atan2(pts[11].y + py, pts[11].x + px);
+            double gap = Norm(a11) - Norm(a1);
+            if (gap < 0) gap += CaveGeometry.TAU;
+            double size = gap / 10.0 * 11.0;
+            if (size <= 0 || size > 0.5) return;
+            known.Add(new CaveState.ChunkEntry { go = go, native = native, from = Norm(a1), size = size, offX = px, offY = py });
+        }
+
         public static bool TryReadDouble2(object o, out double x, out double y)
         {
             x = y = 0;
@@ -164,11 +173,6 @@ namespace SFSCave
         static readonly Dictionary<string, List<Chain>> wallCache = new Dictionary<string, List<Chain>>();
         static string CacheKey(Planet p) { return p == null ? "_" : (p.codeName ?? p.Radius.ToString("R")); }
 
-        // 全周高度场：Rebuild 算一次，P1/P5 hook 共用。
-        // ★ 关键：存【稀疏精确采样点】+ 二分插值，不重采样到均匀表。
-        //   均匀表(7200点/0.05°)会把窄洞的深谷抹平（实机 U 形洞底 90.137° 落在格点间，
-        //   直接 FirstWallRadius=314985.6，查表却是 315018）——稀疏点保留顶点角度±EPS，
-        //   二分插值能精确保留任意窄的洞底。
         sealed class HeightField
         {
             public double[] th; // 升序角度 [0,2π)
@@ -192,8 +196,7 @@ namespace SFSCave
                 double a = Norm(Math.Atan2(pt.y, pt.x));
                 raw.Add(a - EPS); raw.Add(a); raw.Add(a + EPS);
             }
-            // ★ 必须先 Norm 到 [0,2π) 再排序：否则 a−EPS<0 的负角排最前，Norm 后变 ≈2π，
-            //   后续所有基底点(0,2°,4°…)被误判倒退而丢弃 → 采样点塌缩 → 全星球高度场被洞底污染。
+
             var normed = new List<double>(raw.Count);
             foreach (var a0 in raw) normed.Add(((a0 % CaveGeometry.TAU) + CaveGeometry.TAU) % CaveGeometry.TAU);
             normed.Sort();
@@ -270,20 +273,15 @@ namespace SFSCave
                 }
             }
             bool centerBlocked = CaveGeometry.CenterBlocked(strokes, Config.halfThickness);
-            bool full = CaveState.IsFullCustom(p);
-            if (centerBlocked && CaveState.LatchFullCustom(p)) full = true; // one-way latch
 
-            // 地表基线只服务全自建模式；局部模式完全不需要，跳过 (20000点 naive 是卡顿主因之一)
-            List<Chain> surface = full ? BuildSurfaceBaseline(R, walls.chains) : new List<Chain>();
+            bool full = centerBlocked;
+
+            List<Chain> surface = full ? BuildSurfaceBaseline(R, walls.chains, strokes) : new List<Chain>();
             long tBaseline = sw.ElapsedMilliseconds;
             // bridges (local mode): suppressed surface that is solid soil
             var bridges = full ? new List<Chain>() : BuildBridges(p, walls.chains, strokes, R);
             long tBridges = sw.ElapsedMilliseconds;
 
-            // 原生多边形按 chunk 维护高度场（游戏自己管加载，我们按首墙半径改写 points）。
-            // ★ 自建描边不再逐 chunk 构建：原生 chunk 按需加载（玩家附近 ±半径+5m），火箭
-            //   高速冲过未加载区那里两块 collider 都没有。洞壁几何是固定的，改挂到【全周常驻
-            //   容器】，与 chunk 生命周期解耦（定稿 D2：自建描边绕开按需加载）。
             int totalCore = 0;
             foreach (var ck in CaveState.Chunks(p))
             {
@@ -296,7 +294,7 @@ namespace SFSCave
                 {
                     if (ck.native != null) { RefreshNativePoints(p, ck, R); ck.native.enabled = true; totalCore++; }
                 }
-                // 清理旧版挂在 chunk 下的自建边（若有），避免与常驻容器重复碰撞
+
                 if (ck.edgeChild != null) { UnityEngine.Object.Destroy(ck.edgeChild); ck.edgeChild = null; }
             }
 
@@ -309,13 +307,13 @@ namespace SFSCave
             // cavities=洞腔边界(walls.chains)，用于裁剪实体段扩张、防止侵入相邻洞腔。
             // F9 三色：洞壁=青，补偿弧/地表=黄，原生高度场=品红。
             CacheDebugAux(p, walls.chains, full ? surface : bridges);
-            ApplyEdgesGlobal(edgeRoot, edgeChains, walls.chains);
+            ApplyEdgesGlobal(edgeRoot, edgeChains, walls.chains, strokes, R);
             int totalAux = CountPts(edgeChains);
             Debug.Log($"[SFSCave] Rebuild {strokes.Count}笔 {walls.chains.Count}链 " +
                       $"{(full ? "全自建" : "高度场主+自建辅")}: core块={totalCore} 辅助边点={totalAux} " +
                       $"surf={tSurf} union={tUnion - tSurf} baseline={tBaseline - tUnion} " +
                       $"bridges={tBridges - tBaseline} apply={sw.ElapsedMilliseconds - tBridges} total={sw.ElapsedMilliseconds}ms");
-            CollectColliderGeometry(p, out _, out var dbgLines, out _);
+            CollectColliderGeometry(p, out _, out var dbgLines, out _, out _);
             int li = 0;
             foreach (var line in dbgLines)
             {
@@ -326,55 +324,83 @@ namespace SFSCave
             }
         }
 
-        // Sample the surface baseline at arc-length step, cut gaps where a wall crosses it.
-        static List<Chain> BuildSurfaceBaseline(double R, List<Chain> walls)
+        static List<Chain> BuildSurfaceBaseline(double R, List<Chain> walls, List<Stroke> strokes)
         {
-            var result = new List<Chain>();
-            int step = Math.Max(3, (int)Math.Ceiling(Config.surfaceStep / R * 1000)); // rough density
-            step = Math.Max(720, (int)(CaveGeometry.TAU * R / Config.surfaceStep));
-            if (step > 20000) step = 20000;
-            // collect wall segments for crossing test
-            var wsegs = new List<KeyValuePair<Vec2, Vec2>>();
+            const double maxStepArc = 8.0;
+            double eps = 0.05 / R; // 5cm 角分辨率，洞口边界够锐
+            var angles = new List<double>();
             foreach (var ch in walls)
-            {
-                int n = ch.closed ? ch.pts.Count : ch.pts.Count - 1;
-                for (int i = 0; i < n; i++) wsegs.Add(new KeyValuePair<Vec2, Vec2>(ch.pts[i], ch.pts[(i + 1) % ch.pts.Count]));
-            }
-            var pts = new List<Vec2>(step + 1);
-            for (int i = 0; i <= step; i++)
-            {
-                double th = CaveGeometry.TAU * i / step;
-                double rad = CaveGeometry.Rsurf(th, R);
-                pts.Add(new Vec2(rad * Math.Cos(th), rad * Math.Sin(th)));
-            }
-            bool inHole = false;
-            var cur = new List<Vec2>();
-            for (int i = 0; i < pts.Count - 1; i++)
-            {
-                var a = pts[i]; var b = pts[i + 1];
-                double cut = double.NaN; Vec2 cutPt = default(Vec2);
-                foreach (var seg in wsegs)
+                foreach (var pt in ch.pts)
                 {
-                    double t = SegHitParam(a, b, seg.Key, seg.Value);
-                    if (!double.IsNaN(t) && (double.IsNaN(cut) || t < cut)) { cut = t; cutPt = new Vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t); }
+                    double a = Norm(Math.Atan2(pt.y, pt.x));
+                    angles.Add(a - eps); angles.Add(a); angles.Add(a + eps);
                 }
-                if (!double.IsNaN(cut))
+            if (angles.Count == 0)
+            {
+                // 无洞壁：整圈实心地表（保险路径）
+                int nn = Math.Min(20000, Math.Max(720, (int)(CaveGeometry.TAU * R / maxStepArc)));
+                var ring = new List<Vec2>(nn);
+                for (int i = 0; i < nn; i++)
                 {
-                    if (!inHole) { cur.Add(cutPt); if (cur.Count > 1) result.Add(new Chain(cur, false)); inHole = true; }
-                    else { cur = new List<Vec2> { cutPt }; inHole = false; }
+                    double th = CaveGeometry.TAU * i / nn, rad = CaveGeometry.Rsurf(th, R);
+                    ring.Add(new Vec2(rad * Math.Cos(th), rad * Math.Sin(th)));
                 }
-                else if (!inHole) { if (cur.Count == 0) cur.Add(a); cur.Add(b); }
+                return new List<Chain> { new Chain(ring, true) };
             }
-            if (!inHole && cur.Count > 1) result.Add(new Chain(cur, false));
+
+            var normed = new List<double>(angles.Count);
+            foreach (var a0 in angles) normed.Add(Norm(a0));
+            normed.Sort();
+            var uniq = new List<double>();
+            foreach (var a in normed)
+                if (uniq.Count == 0 || a - uniq[uniq.Count - 1] > eps * 0.5) uniq.Add(a);
+            int n = uniq.Count;
+            var solid = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                double th = uniq[i];
+                solid[i] = !IsMouth(th, CaveGeometry.Rsurf(th, R), strokes);
+            }
+
+            var runs = new List<List<int>>();
+            var cur = new List<int>();
+            for (int i = 0; i < n; i++) { if (solid[i]) cur.Add(i); else { if (cur.Count > 0) { runs.Add(cur); cur = new List<int>(); } } }
+            if (cur.Count > 0) runs.Add(cur);
+            if (runs.Count > 1 && solid[0] && solid[n - 1])
+            {
+                var f = runs[0]; var l = runs[runs.Count - 1];
+                runs.RemoveAt(0); runs.RemoveAt(runs.Count - 1);
+                var merged = new List<int>(l); merged.AddRange(f); runs.Add(merged);
+            }
+            // 全圈实心：合并后唯一 run 覆盖首尾，角度展开接近 TAU
+            var result = new List<Chain>();
+            foreach (var run in runs)
+            {
+                if (run.Count < 2) continue;
+                var angs = new List<double>(run.Count);
+                double prev = uniq[run[0]];
+                foreach (int idx in run)
+                {
+                    double a = uniq[idx];
+                    while (a < prev - Math.PI) a += CaveGeometry.TAU;
+                    angs.Add(a); prev = a;
+                }
+                double a0 = angs[0], a1 = angs[angs.Count - 1];
+                if (a1 - a0 < 1e-9) continue;
+                bool closed = a1 - a0 >= CaveGeometry.TAU - 1e-6;
+                int sub = Math.Max(1, (int)Math.Ceiling((a1 - a0) * R / maxStepArc));
+                var pts = new List<Vec2>(sub + 1);
+                for (int s = 0; s <= sub; s++)
+                {
+                    double th = a0 + (a1 - a0) * s / sub, rad = CaveGeometry.Rsurf(th, R);
+                    pts.Add(new Vec2(rad * Math.Cos(th), rad * Math.Sin(th)));
+                }
+                if (closed) pts.RemoveAt(pts.Count - 1);
+                result.Add(new Chain(pts, closed));
+            }
             return result;
         }
 
-        // 补偿弧 = 规格 §3.3 逐角判据：高度场被压(fw<Rsurf−tol) 且 地表实心土(非井口空腔)
-        //   的角度段，沿 Rsurf 连成折线。一端自然接井口壁端、一端接高度场恢复 Rsurf 的角度点。
-        // ★ 之前用"相邻井口壁端配对+中点判据"是错的：径向竖井中点落空腔→整根不补（脊丢失）；
-        //   U 形只补两臂之间、外侧漏。必须回到逐角判据。
-        // 性能：不做全周网格。采样角 = 洞壁顶点极角 ± EPS(EPS=0.05m/R, 米级)，只在洞附近；
-        //   FirstWallRadius 仅对这些点算一次；IsMouth(贵)只对"已确认被压"的点算。
         static List<Chain> BuildBridges(Planet p, List<Chain> walls, List<Stroke> strokes, double R)
         {
             const double tol = 0.5;
@@ -485,8 +511,7 @@ namespace SFSCave
                     }
                     else if (ia != ib)
                     {
-                        // ★ 跨界段：按 chunk 角边界求交截断，保留域内那一截（不再双侧丢弃）。
-                        //   旧逻辑丢弃跨界段 → 每 chunk 边界丢一小截（实测 0.73% 洞壁长）→ 补偿弧/洞壁端点接不上 → 漏缝。
+
                         double edge = ib ? lo : hi; // ia&&!ib → 出界于hi；!ia&&ib → 入界于lo
                         Vec2 inside = ib ? b : a, outside = ib ? a : b;
                         var cut = RayAngleHit(inside, outside, edge);
@@ -531,12 +556,12 @@ namespace SFSCave
             if (Math.Abs(den) < 1e-9) return double.NaN;
             double t = ((a.x - p.x) * sy - (a.y - p.y) * sx) / den;
             double u = ((a.x - p.x) * ry - (a.y - p.y) * rx) / den;
-            return (t > 1e-7 && t < 1 - 1e-7 && u >= -1e-7 && u <= 1 + 1e-7) ? t : double.NaN;
+            // 端点也算命中：洞壁经 ClipChainToSurface 后端点正好落在地表基线上，
+            // 排除 t≈0/1 会漏掉洞口交点（全自建补偿弧堵洞口的另一半原因）。
+            // 相邻基线段的重复计数由调用方的角度去重兜住。
+            return (t >= -1e-7 && t <= 1 + 1e-7 && u >= -1e-7 && u <= 1 + 1e-7) ? t : double.NaN;
         }
 
-        // ★ 全周常驻描边容器：洞壁几何固定，不能挂在按需加载的 chunk 子物体下
-        //   （火箭高速冲到未加载区时 chunk 不存在 → 描边一起消失 → 两层碰撞体全空）。
-        //   容器 DontDestroyOnLoad，每帧 Follow 到行星中心渲染坐标，顶点用绝对行星坐标。
         static GameObject EnsureEdgeRoot(Planet p)
         {
             var go = CaveState.EdgeRoot(p);
@@ -621,16 +646,17 @@ namespace SFSCave
             return boxes;
         }
 
-        // 点是否落在任一洞腔内部。洞腔 = 外环(面积>0)内 ∩ 内环(面积<0)外。
         static bool PointInAnyCavity(double px, double py, List<CavityBox> boxes)
         {
-            bool inside = false;
+            bool inCavity = false, inRock = false;
             foreach (var b in boxes)
             {
                 if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) continue; // AABB 预筛
-                if (PointInRing(px, py, b.pts)) inside = b.solid;
+                if (!PointInRing(px, py, b.pts)) continue;
+                if (b.solid) inCavity = true;
+                else inRock = true;
             }
-            return inside;
+            return inCavity && !inRock;
         }
 
         // 从 q 沿岩石法线 (rnx,rny) 的安全扩张量：若 maxExt 终点侵入别的洞腔，
@@ -649,42 +675,71 @@ namespace SFSCave
             return lo * 0.85;
         }
 
+        static bool InAnyStrokeCavity(double px, double py, List<Stroke> strokes)
+        {
+            if (strokes == null) return false;
+            foreach (var st in strokes)
+            {
+                double hw = st.HalfThickness > 0 ? st.HalfThickness : Config.halfThickness;
+                if (st.points.Count == 1)
+                {
+                    if (CaveGeometry.DistPtSeg(px, py, st.points[0], st.points[0]) <= hw) return true;
+                    continue;
+                }
+                for (int i = 0; i + 1 < st.points.Count; i++)
+                    if (CaveGeometry.DistPtSeg(px, py, st.points[i], st.points[i + 1]) <= hw) return true;
+            }
+            return false;
+        }
+
         // 高速"插入线中动不了"根治：零厚度 EdgeCollider 法线会翻转。改用【单向岩石侧实体段】——
         // 每段一个矩形：洞腔侧边 A→B 保持原洞壁线(不压洞)，岩石侧边朝空腔反方向外扩 rockD。
         // 每段独立 → 规避连续 offset 带在内凹处的自交死结；全部 usedByComposite 合并成一个
         // CompositeCollider2D(实心、法线恒朝洞腔)，运行时开销比一堆 EdgeCollider 更低。
         // 岩石侧方向(验证 --rockside)：闭合环面积>0 → 洞腔在左法线侧 → 岩石=右法线(+dy,-dx)；
         // 面积<0 反之；开链(补偿弧)空腔在径向外侧 → 岩石朝地心。
-        static void ApplyEdgesGlobal(GameObject root, List<Chain> chains, List<Chain> cavities)
+        // 岩石侧外扩的地表裁剪：悬空岛很薄时，2m 外扩可能顶出原生地表形成突起。
+        // 沿法线二分，取仍完全位于地表以下的最大外扩量。
+        static double SafeExtendToSurface(Vec2 q, double rnx, double rny, double maxExt, double R)
         {
-            foreach (var old in root.GetComponents<EdgeCollider2D>()) UnityEngine.Object.Destroy(old);
-            foreach (var old in root.GetComponents<PolygonCollider2D>()) UnityEngine.Object.Destroy(old);
+            Func<double, bool> ok = t =>
+            {
+                double x = q.x + rnx * t, y = q.y + rny * t;
+                double rad = Math.Sqrt(x * x + y * y);
+                if (rad < 1e-9) return true;
+                double th = Math.Atan2(y, x);
+                return rad <= CaveGeometry.Rsurf(th, R) - 0.05;
+            };
+            if (ok(maxExt)) return maxExt;
+            if (!ok(0)) return 0;
+            double lo = 0, hi = maxExt;
+            for (int i = 0; i < 18; i++)
+            {
+                double mid = (lo + hi) * 0.5;
+                if (ok(mid)) lo = mid; else hi = mid;
+            }
+            return lo * 0.95;
+        }
+
+        static void ApplyEdgesGlobal(GameObject root, List<Chain> chains, List<Chain> cavities, List<Stroke> strokes, double R)
+        {
+
+            foreach (var old in root.GetComponents<EdgeCollider2D>()) UnityEngine.Object.DestroyImmediate(old);
+            foreach (var old in root.GetComponents<PolygonCollider2D>()) UnityEngine.Object.DestroyImmediate(old);
             var oldComp = root.GetComponent<CompositeCollider2D>();
-            if (oldComp != null) UnityEngine.Object.Destroy(oldComp);
+            if (oldComp != null) UnityEngine.Object.DestroyImmediate(oldComp);
+            debugExpandCache.Clear(); // 与本次重建的 collider 一一对应
 
             const double rockD = 2.0; // 朝岩石单向加厚(米)。洞腔侧不动,不影响洞宽。
 
             var cavityBoxes = BuildCavityBoxes(cavities); // 一次预计算，供各段裁剪复用
 
-            // ★ 不用 CompositeCollider2D：它接管子 collider 后会清空 PolygonCollider2D.points，
-            //   且合并几何在 chunk 增删触发物理重建时丢失 → 青线/物理随 chunk 切换时有时无。
-            //   改用独立实心矩形 PolygonCollider2D：每段自带 rockD 厚度，法线恒朝洞腔，
-            //   高速穿越时从体外进入体内被推回，不翻转、不卡墙，也不依赖任何重建时机。
             foreach (var ch in chains)
             {
                 if (ch.pts.Count < 2) continue;
                 var pts = ch.pts;
                 int n = ch.closed ? pts.Count : pts.Count - 1;
                 if (n < 1) continue;
-
-                int sign = 1; // 闭合环: +1 岩石在右法线, -1 岩石在左法线
-                if (ch.closed)
-                {
-                    double a2 = 0;
-                    for (int i = 0, j = n - 1; i < n; j = i++)
-                        a2 += pts[j].x * pts[i].y - pts[i].x * pts[j].y;
-                    sign = a2 > 0 ? 1 : -1;
-                }
 
                 for (int i = 0; i < n; i++)
                 {
@@ -694,48 +749,64 @@ namespace SFSCave
                     double len = Math.Sqrt(dx * dx + dy * dy);
                     if (len < 1e-6) continue;
 
-                    double rnx, rny; // 岩石侧单位法线
+                    double nx = dy / len, ny = -dx / len; // 右法线，恒垂直于墙段
+                    double rnx, rny;
                     if (ch.closed)
                     {
-                        rnx = sign * dy / len;
-                        rny = -sign * dx / len;
+                        rnx = nx; rny = ny;
                     }
                     else
                     {
                         double mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5;
-                        double ml = Math.Sqrt(mx * mx + my * my);
-                        if (ml < 1e-6) continue;
-                        rnx = -mx / ml; rny = -my / ml;
+                        double probe = Math.Min(0.5, len * 0.2);
+                        bool rightCavity = InAnyStrokeCavity(mx + nx * probe, my + ny * probe, strokes);
+                        bool leftCavity = InAnyStrokeCavity(mx - nx * probe, my - ny * probe, strokes);
+                        if (rightCavity && !leftCavity) { rnx = -nx; rny = -ny; }
+                        else if (leftCavity && !rightCavity) { rnx = nx; rny = ny; }
+                        else
+                        {
+
+                            double ml = Math.Sqrt(mx * mx + my * my);
+                            if (ml < 1e-6) continue;
+                            double dot = (-mx / ml) * nx + (-my / ml) * ny;
+                            if (dot >= 0) { rnx = nx; rny = ny; }
+                            else { rnx = -nx; rny = -ny; }
+                        }
                     }
 
-                    // 两端各算安全扩张量并取最小：任一端的岩石侧若逼近另一个洞腔就收缩，
+                // 两端各算安全扩张量并取最小：任一端的岩石侧若逼近另一个洞腔就收缩，
                     // 避免两洞间隔<rockD 时 A 的墙压进 B 洞腔（薄壁处合成完整薄墙）。
                     double ext = Math.Min(SafeExtend(a, rnx, rny, rockD, cavityBoxes),
                                           SafeExtend(b, rnx, rny, rockD, cavityBoxes));
+
+                    ext = Math.Min(ext, Math.Min(
+                        SafeExtendToSurface(a, rnx, rny, ext, R),
+                        SafeExtendToSurface(b, rnx, rny, ext, R)));
                     if (ext < 0.05) continue;
 
+                    var p0 = new Vector2((float)a.x, (float)a.y);
+                    var p1 = new Vector2((float)b.x, (float)b.y);
+                    var p2 = new Vector2((float)(b.x + rnx*ext), (float)(b.y + rny*ext));
+                    var p3 = new Vector2((float)(a.x + rnx*ext), (float)(a.y + rny*ext));
                     var pc = root.AddComponent<PolygonCollider2D>();
-                    pc.points = new[] {
-                        new Vector2((float)a.x, (float)a.y),
-                        new Vector2((float)b.x, (float)b.y),
-                        new Vector2((float)(b.x + rnx*ext), (float)(b.y + rny*ext)),
-                        new Vector2((float)(a.x + rnx*ext), (float)(a.y + rny*ext))
-                    };
+                    pc.points = new[] { p0, p1, p2, p3 };
                     pc.isTrigger = false; // 独立实心碰撞体（非 composite、非 trigger）
+                    // F9 第四色：把真实碰撞矩形（含岩石侧外扩）画出来。空气碰撞要看的是
+                    // 这条实体带有没有侵入本该是空气的洞腔；只画 A→B 洞壁线不够。
+                    debugExpandCache.Add(new List<Vec2> {
+                        new Vec2(p0.x, p0.y), new Vec2(p1.x, p1.y),
+                        new Vec2(p2.x, p2.y), new Vec2(p3.x, p3.y), new Vec2(p0.x, p0.y)
+                    });
                 }
             }
         }
 
-        // 高度场为主：把原生 PolygonCollider2D 的 path 改成"圆心 → 首墙半径(绿线)"核心层。
-        // 照旧 mod BuildCorePath（实机验证）：path[0]=圆心(-offset)，之后每角 CosSin(θ,h(θ))-offset，
-        // PolygonCollider2D 自动闭合末点回圆心。火箭在核心层外(洞腔)飞 = 进洞。
         static void ApplyCorePath(Planet p, CaveState.ChunkEntry ck, List<Chain> walls, double R, double lo, double hi)
         {
             var pc = ck.native;
             if (pc == null) return;
             Vector2 offset = new Vector2((float)ck.offX, (float)ck.offY);
 
-            // 采样角度：均匀基底(按弧长) ∪ 洞壁顶点角(±EPS 捕捉 U 形拐点)，与沙盒 recalc 同策略。
             var angles = new List<double>();
             double arc = Math.Max(hi - lo, 1e-4) * R;
             int baseN = Math.Max(8, Math.Min(512, (int)Math.Ceiling(arc / Config.surfaceStep)));
@@ -783,6 +854,7 @@ namespace SFSCave
         static Planet debugAuxOwner;
         static List<List<Vec2>> debugAuxCache = new List<List<Vec2>>();  // 洞壁（青）
         static List<List<Vec2>> debugBridgeCache = new List<List<Vec2>>(); // 补偿弧（黄）
+        static List<List<Vec2>> debugExpandCache = new List<List<Vec2>>(); // 岩石侧外扩实体矩形（橙）
 
         // wallChains/auxChains 分开缓存，便于 F9 三色区分洞壁与补偿弧。
         static void CacheDebugAux(Planet p, List<Chain> wallChains, List<Chain> auxChains)
@@ -796,11 +868,12 @@ namespace SFSCave
                 if (ch.pts != null && ch.pts.Count >= 2) debugBridgeCache.Add(new List<Vec2>(ch.pts));
         }
 
-        public static void CollectColliderGeometry(Planet p, out List<List<Vec2>> core, out List<List<Vec2>> aux, out List<List<Vec2>> bridges)
+        public static void CollectColliderGeometry(Planet p, out List<List<Vec2>> core, out List<List<Vec2>> aux, out List<List<Vec2>> bridges, out List<List<Vec2>> expand)
         {
             core = new List<List<Vec2>>();
             aux = new List<List<Vec2>>();
             bridges = new List<List<Vec2>>();
+            expand = new List<List<Vec2>>();
             foreach (var ck in CaveState.Chunks(p))
             {
                 if (ck.go == null) continue;
@@ -825,27 +898,30 @@ namespace SFSCave
             {
                 foreach (var line in debugAuxCache) aux.Add(new List<Vec2>(line));
                 foreach (var line in debugBridgeCache) bridges.Add(new List<Vec2>(line));
+                foreach (var line in debugExpandCache) expand.Add(new List<Vec2>(line));
             }
         }
 
-        // ===== 原生 PolygonCollider2D 地表点改写（真正的"碰撞高度场"落地）=====
-        // 反编译 GetTerrainPoints: points[0]=起点深埋, points[1..11]=地表, points[12]=终点深埋。
-        // ★ 只在【真被洞压低】的地表点改写；无洞点保留游戏原始精确地形（含深埋点），
-        //   否则 180 基底插值会把海洋/无洞海底碰撞点改错最多 ~84m（"海底碰撞被改变"根因）。
-        // 调用方须提供 offset（chunk.position，行星本地绝对系下的浮动原点）。
         public static bool RewriteNativeSurface(PolygonCollider2D pc, Planet p, double R, double offX, double offY)
         {
             if (pc == null || !HasField(p)) return false;
             var pts = pc.points;
             if (pts == null || pts.Length < 13) return false;
             var walls = CachedWalls(p);
-            // 地表点 points[1..11]：仅被洞压低的点改写（同源判据），无洞点原样保留
+
             for (int i = 1; i <= 11; i++)
             {
                 double px = pts[i].x + offX, py = pts[i].y + offY; // 绝对(行星本地)
                 double th = Math.Atan2(py, px);
-                if (!IsHollowAngle(p, th, walls, R, out double fw)) continue; // 无洞：保留原始点
-                pts[i] = new Vector2((float)(fw * Math.Cos(th) - offX), (float)(fw * Math.Sin(th) - offY));
+                double targetRad;
+                if (IsHollowAngle(p, th, walls, R, out double fw)) targetRad = fw; // 洞区：首墙半径
+                else
+                {
+                    double h;
+                    try { h = p.GetTerrainHeightAtAngle(th, false); } catch { h = 0; }
+                    targetRad = R + h; // 无洞：原生真实地表（恢复被撤销/清空的洞）
+                }
+                pts[i] = new Vector2((float)(targetRad * Math.Cos(th) - offX), (float)(targetRad * Math.Sin(th) - offY));
             }
             // 深埋点 points[0]/[12]：按对应端点(1/11)的最终半径下移 1000m。
             // 端点无洞时其半径就是原始地形，深埋点重算后与原值一致（无害）；端点被压则随之下移。
@@ -858,19 +934,6 @@ namespace SFSCave
                 double baseRad = Math.Sqrt(px * px + py * py); // 端点最终半径（原始或被压后）
                 double rad = Math.Max(1.0, baseRad - 1000.0);
                 pts[idx] = new Vector2((float)(rad * Math.Cos(th) - offX), (float)(rad * Math.Sin(th) - offY));
-            }
-            // 诊断：每块打一行角度范围 + 最小半径，看洞所在 chunk 是否被覆盖/压低
-            {
-                double minRad = double.MaxValue, minTh = 0, maxTh = 0;
-                for (int i = 1; i <= 11; i++)
-                {
-                    double ax = pts[i].x + offX, ay = pts[i].y + offY;
-                    double rad = Math.Sqrt(ax * ax + ay * ay);
-                    double th = Math.Atan2(ay, ax) * 180 / Math.PI;
-                    if (rad < minRad) { minRad = rad; minTh = th; }
-                    if (i == 1) maxTh = th;
-                }
-                Debug.Log($"[SFSCave] 改写诊断 off=({offX:F0},{offY:F0}) 角度~{maxTh:F4}° 最小半径={minRad:F1}@{minTh:F4}°");
             }
             pc.points = pts;
             return true;

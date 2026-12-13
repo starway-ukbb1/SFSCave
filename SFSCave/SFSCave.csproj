@@ -8,14 +8,23 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
-    <GameDir>D:\xiazai\Spaceflight Simulator\1.7\Spaceflight Simulator Game</GameDir>
+    <!-- 构建时传入：-p:GameDir="你的游戏安装目录"，仓库内不保存任何本机绝对路径 -->
+    <GameDir Condition="'$(GameDir)' == ''">$(SFSCaveGameDir)</GameDir>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Icons\undo.png"><LogicalName>SFSCave.Icons.undo.png</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Icons\redo.png"><LogicalName>SFSCave.Icons.redo.png</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Icons\clear.png"><LogicalName>SFSCave.Icons.clear.png</LogicalName></EmbeddedResource>
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../CaveGeom/CaveGeom.csproj" />
   </ItemGroup>
+  <Target Name="CheckGameDir" BeforeTargets="ResolveReferences">
+    <Error Condition="'$(GameDir)' == ''" Text="请先指定游戏目录：dotnet build -p:GameDir=&quot;你的游戏安装目录&quot;" />
+  </Target>
   <ItemGroup>
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\Assembly-CSharp.dll</HintPath>
@@ -38,8 +47,17 @@
     <Reference Include="UnityEngine.UI">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.UI.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\UnityEngine.ImageConversionModule.dll</HintPath>
     </Reference>
   </ItemGroup>
 </Project>

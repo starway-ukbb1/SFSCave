@@ -10,6 +10,7 @@ namespace SFSCave
 {
     static class CavePatch
     {
+        static bool p6Logged; // P6 一次性诊断，确认 hook 真的生效
         // ---- P1: TerrainColliderManager+Chunk ctor postfix ----
         // 这里才是"碰撞高度场"真正落地处：Chunk ctor 内 GetTerrainPoints 已用原始高度填好
         // PolygonCollider2D.points，postfix 立即按首墙半径覆盖地表点。P1'（改 out height[]）
@@ -20,25 +21,27 @@ namespace SFSCave
         {
             try
             {
-                if (!CaveState.enabled) return;
-                if (planet == null) return;
-                // 动态 chunk 增删（玩家移动）：无洞也要刷新登记，否则 debug 线漏画新块。
-                if (CaveState.Strokes(planet).Count == 0) CaveBuilder.DiscoverChunksPublic(planet);
+                if (!CaveState.enabled || planet == null) return;
+                var strokes = CaveState.Strokes(planet);
+                if (strokes.Count == 0) return; // 无洞：原生块照常，不做任何反射/扫描
+
+                if (!CaveBuilder.HasField(planet))
+                {
+                    CaveBuilder.Rebuild(planet); // 罕见：缓存尚未建立（首块/换星球）
+                    return;
+                }
                 var ct = __instance.GetType();
                 var go = AccessTools.Field(ct, "gameObject")?.GetValue(__instance) as GameObject;
-                if (go == null) { Debug.LogWarning("[SFSCave] P1 gameObject 字段读取为 null，chunk 未登记"); return; }
-                var pc = go.GetComponent<PolygonCollider2D>();
                 var posObj = AccessTools.Field(ct, "position")?.GetValue(__instance);
+                if (go == null || !CaveBuilder.TryReadDouble2(posObj, out double px, out double py)) return;
+                var pc = go.GetComponent<PolygonCollider2D>();
+                if (pc == null) return;
 
-                // 新块构造：立即把地表点压到首墙半径（高度场真正生效）
-                if (pc != null && CaveState.Strokes(planet).Count > 0 &&
-                    CaveBuilder.TryReadDouble2(posObj, out double px, out double py) &&
-                    CaveBuilder.RewriteNativeSurface(pc, planet, planet.Radius, px, py))
-                {
-                    Debug.Log($"[SFSCave] P1 新块地表点已按高度场改写 (off={px:F0},{py:F0})");
-                }
-                // 角域登记仍交给 DiscoverChunks（postfix 的 size 不可靠）；有洞时触发重建自建边。
-                if (CaveState.Strokes(planet).Count > 0) CaveBuilder.Rebuild(planet);
+                CaveBuilder.RegisterChunk(planet, go, pc, px, py);
+                bool full = CaveGeometry.CenterBlocked(CaveState.AllActive(planet), Config.halfThickness);
+                if (full) { pc.enabled = false; return; }
+                CaveBuilder.RewriteNativeSurface(pc, planet, planet.Radius, px, py);
+                pc.enabled = true;
             }
             catch (Exception e) { Debug.LogWarning("[SFSCave] ColliderPostfix: " + e.Message); }
         }
@@ -71,12 +74,6 @@ namespace SFSCave
         // Eat camera pan while brush dragging, so the terrain under cursor stays put.
         public static bool DragPrefix() { return !CaveState.suppressPan; }
 
-        // ---- P5: Planet.GetTerrainHeightAtAngles postfix ----
-        // h(theta) = first-wall radius (B route). Only clamp:true branch; visual clamp:false untouched.
-        // Side effects on HUD/landing are explicitly allowed (D1).
-        // ★ 只在该角度【确实被洞压低】时才改：原实现无条件 h=fw−R 覆盖，海洋区地形高度本来是
-        //   负值、被 clampToWater 钳到 0，我们却改回负值 → 火箭入水/水面火箭/烟雾接地全被污染
-        //   （"盖过海位置"）。没洞角度必须原样返回，保护 clamp 语义。
         public static void TerrainHeightPostfix(Planet __instance, double[] angleRadians,
             bool clampToWater, double[] __result)
         {
@@ -117,12 +114,18 @@ namespace SFSCave
                 var rocket = rocketF?.GetValue(__instance);
                 if (rocket == null) return true;
                 var rt = rocket.GetType();
-                var locF = rt.GetField("location", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                FieldInfo locF = null;
+                for (var cur = rt; cur != null && locF == null; cur = cur.BaseType)
+                    locF = cur.GetField("location", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 object locObj = locF?.GetValue(rocket);
                 if (locObj == null) return true;
-                // location 是 Obs<Location>（.Value=Location），Location 有 public planet/position
+                // location 是 WorldLocation（.Value 属性 → Location），Location 有 public planet/position
                 var loc = ResolveLocation(locObj) as SFS.World.Location;
-                if (loc == null) return true;
+                if (loc == null)
+                {
+                    if (!p6Logged) { Debug.LogWarning("[SFSCave] P6: location resolve failed: " + locObj.GetType().FullName); p6Logged = true; }
+                    return true;
+                }
                 var planet = loc.planet;
                 var pos = loc.position;
                 if (planet == null) return true;
@@ -135,7 +138,10 @@ namespace SFSCave
                     double hw = st.HalfThickness > 0 ? st.HalfThickness : Config.halfThickness;
                     for (int i = 0; i + 1 < st.points.Count; i++)
                         if (CaveGeometry.DistPtSeg(p.x, p.y, st.points[i], st.points[i + 1]) <= hw)
+                        {
+                            if (!p6Logged) { Debug.Log("[SFSCave] P6: 洞腔内跳过水物理 (海底隧道)"); p6Logged = true; }
                             return false; // 洞腔内 → 跳过水物理
+                        }
                 }
             }
             catch { /* 异常时放行原逻辑，绝不因 mod 崩游戏 */ }
@@ -144,10 +150,13 @@ namespace SFSCave
 
         static object ResolveLocation(object locObj)
         {
-            // location 字段可能是 Obs<Location> (有 .Value) 或直接 Location
+
+            var f = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             var t = locObj.GetType();
-            var vF = t.GetField("Value", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (vF != null && vF.GetValue(locObj) is object v) return v;
+            var vP = t.GetProperty("Value", f);
+            if (vP != null && vP.GetValue(locObj) is object vp) return vp;
+            var vF = t.GetField("Value", f);
+            if (vF != null && vF.GetValue(locObj) is object vf) return vf;
             return locObj;
         }
 

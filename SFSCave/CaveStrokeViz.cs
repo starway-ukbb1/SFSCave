@@ -14,8 +14,10 @@ namespace SFSCave
     {
         const string ChildName = "CaveStrokeViz";
         const float Z = -1f;                 // 压在地形之前
-        public static Color StrokeColor = new Color(0f, 0f, 0f, 0.45f); // 半透明黑（旧 mod 语义）
-        public static int SortingOrder = 11; // 地形默认 10，压其上
+
+        public static Color StrokeColor = new Color(0f, 0f, 0f, 1f);
+
+        public static int SortingOrder = 20;
 
         static Material mat;
         static Material Material
@@ -23,43 +25,18 @@ namespace SFSCave
             get
             {
                 if (mat != null) return mat;
-                // 深度去重：全部笔迹三角形都在同一 Z 平面，用 ZTest=Less + ZWrite=On，
-                // 同一像素只有第一个写深度的三角形通过，后续重叠三角形被剔除 → alpha 不累积，
-                // 交叉/锐角处不再越叠越黑。Sprites/Default 的 ZWrite 在 shader 内写死 Off，
-                // 无法运行时覆盖，故改用 Standard（暴露 _ZWrite/_ZTest/Blend 属性）；
-                // baseColor.rgb=0（黑）+ alpha=0.45，Standard 在该色下无漫反射/高光，输出即半透明黑。
-                var sh = Shader.Find("Standard");
-                if (sh == null) sh = Shader.Find("Sprites/Default");
+
+                var sh = Shader.Find("Sprites/Default");
                 if (sh == null) return null;
                 mat = new Material(sh);
+                mat.mainTexture = Texture2D.whiteTexture;
                 mat.color = StrokeColor;
-                if (sh.name == "Standard")
-                {
-                    mat.SetFloat("_Mode", 3); // Transparent
-                    mat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
-                    mat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
-                    mat.SetInt("_ZWrite", 1);
-                    mat.SetFloat("_ZTest", (float)UnityEngine.Rendering.CompareFunction.Less);
-                mat.SetFloat("_SpecularHighlights", 0f);
-                mat.SetFloat("_Glossiness", 0f);
-                // ★ 关闭背面剔除：带宽带与端帽 AddDisk 的三角绕序相反，Cull Back 会把
-                //   竖井下端帽整片剔除 → "下端帽缺失"。Cull Off 让两端帽都可见。
-                mat.SetInt("_Cull", 0);
-                    mat.EnableKeyword("_ALPHABLEND_ON");
-                    mat.DisableKeyword("_ALPHATEST_ON");
-                    mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
-                    mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
-                }
                 return mat;
             }
         }
 
         static Vector3 To3(Vec2 p) { return new Vector3((float)p.x, (float)p.y, Z); }
-        static Vector3 To3Cap(Vec2 p) { return new Vector3((float)p.x, (float)p.y, Z - 0.02f); } // 端帽略靠前，压住带末端
 
-        // ★ 收笔后把预览刷新为【底层并集结果】（用户主张：痕迹由并集产生）。
-        //   用 CaveBuilder 缓存的并集链(UnionByClipping)填充多边形；端帽是轮廓的一部分，天然完整。
-        //   拖笔刷时仍走逐笔扩带 Rebuild(实时 0.24ms)，收笔才切到这里。
         public static void RebuildFromUnion(GameObject container, Planet planet)
         {
             if (container == null || planet == null) return;
@@ -78,6 +55,14 @@ namespace SFSCave
                 var local = new List<int>();
                 EarClip(poly, local);
                 foreach (var t in local) ts.Add(baseIdx + t);
+            }
+            Debug.Log($"[SFSCave][VIZ] union chains={walls.Count} verts={vs.Count} tris={ts.Count / 3}");
+
+            if (ts.Count == 0)
+            {
+                Debug.LogWarning("[SFSCave][VIZ] union fill empty -> fallback to per-stroke");
+                Rebuild(container, planet, CaveState.AllActive(planet));
+                return;
             }
             ApplyMesh(container, vs, ts, m);
         }
@@ -155,14 +140,10 @@ namespace SFSCave
                     int start = vs.Count;
                     for (int i = 0; i < seg.Count; i++)
                     {
-                        var a = seg[Mathf.Max(0, i - 1)];
-                        var b = seg[Mathf.Min(seg.Count - 1, i + 1)];
-                        float dx = (float)(b.x - a.x), dy = (float)(b.y - a.y);
-                        float len = Mathf.Sqrt(dx * dx + dy * dy);
-                        if (len < 1e-5f) { dx = 0; dy = 1; len = 1; }
-                        float nx = -dy / len * hw, ny = dx / len * hw;
-                        vs.Add(To3(ClampBelow(new Vec2(seg[i].x + nx, seg[i].y + ny), R)));
-                        vs.Add(To3(ClampBelow(new Vec2(seg[i].x - nx, seg[i].y - ny), R)));
+                        // 斜接(miter)：相邻四边形严格共边，不再在拐角互相重叠 → alpha 不会叠加变黑
+                        BandOffsets(seg, i, hw, out var L, out var Rt);
+                        vs.Add(To3(ClampBelow(L, R)));
+                        vs.Add(To3(ClampBelow(Rt, R)));
                     }
                     for (int i = 0; i + 1 < seg.Count; i++)
                     {
@@ -170,11 +151,12 @@ namespace SFSCave
                         ts.Add(l0); ts.Add(l1); ts.Add(r1);
                         ts.Add(l0); ts.Add(r1); ts.Add(r0);
                     }
-                    // 端帽只在端点确实在地下时画完整圆；端点在地表之上(带宽下缘才在地下)时
-                    // 不画——否则 ClampBelow 会把整个圆盘压成贴地表的扁半圆("半圆残留")，
-                    // 此时带宽已由 ClampBelow 沿地表自然收口，无需端帽。
-                    if (InsideSurf(seg[0], R)) AddDisk(vs, ts, seg[0], hw, 10, R);
-                    if (InsideSurf(seg[seg.Count - 1], R)) AddDisk(vs, ts, seg[seg.Count - 1], hw, 10, R);
+
+                    int n = seg.Count;
+                    Vec2 tStart = new Vec2(seg[1].x - seg[0].x, seg[1].y - seg[0].y);
+                    Vec2 tEnd = new Vec2(seg[n - 1].x - seg[n - 2].x, seg[n - 1].y - seg[n - 2].y);
+                    AddEndCap(vs, ts, seg[0], tStart, hw, 12, R, start, start + 1, true);
+                    AddEndCap(vs, ts, seg[n - 1], tEnd, hw, 12, R, start + (n - 1) * 2, start + (n - 1) * 2 + 1, false);
                 }
             }
 
@@ -189,9 +171,6 @@ namespace SFSCave
             return rad <= CaveGeometry.Rsurf(th, R);
         }
 
-        // 中心线点 p 的带宽是否有部分在地表以下：朝地心侧边缘 p_in=p-hw*r̂ 半径 ≤ Rsurf。
-        // ★ 用带宽下缘而非中心线判定——否则中心线刚出地表就把整段带宽丢弃，
-        //   但带宽下半仍埋在地下 → 轨迹提前消失（过度裁剪）。
         static bool BandInsideSurf(Vec2 p, float hw, double R)
         {
             double rad = System.Math.Sqrt(p.x * p.x + p.y * p.y);
@@ -245,21 +224,101 @@ namespace SFSCave
             return new Vec2(p.x * s, p.y * s);
         }
 
-        static void AddDisk(List<Vector3> vs, List<int> ts, Vec2 center, float radius, int sides, double R)
+        // 求折线第 i 点处的左右带宽边界。用相邻两段偏移线的交点(miter)，
+        // 使第 i 与 i+1 个四边形共享同一条边，彻底消除拐角处重叠导致的 alpha 累加。
+        // 极端锐角时 miter 会爆长，钳制到 3*hw 并退回平均法线（bevel 近似）。
+        static void BandOffsets(List<Vec2> seg, int i, float hw, out Vec2 L, out Vec2 Rt)
         {
+            Vec2 p = seg[i];
+            double n1x, n1y, n2x, n2y; // 前/后段的左法线（已乘 hw）
+            double d1x, d1y, d2x, d2y; // 前/后段方向
+
+            if (i == 0 || i == seg.Count - 1)
+            {
+                Vec2 a = i == 0 ? seg[0] : seg[i - 1];
+                Vec2 b = i == 0 ? seg[1] : seg[i];
+                d1x = b.x - a.x; d1y = b.y - a.y;
+                double l1 = System.Math.Sqrt(d1x * d1x + d1y * d1y);
+                if (l1 < 1e-9) { d1x = 0; d1y = 1; l1 = 1; }
+                n1x = -d1y / l1 * hw; n1y = d1x / l1 * hw;
+                L = new Vec2(p.x + n1x, p.y + n1y);
+                Rt = new Vec2(p.x - n1x, p.y - n1y);
+                return;
+            }
+
+            Vec2 p0 = seg[i - 1], p2 = seg[i + 1];
+            d1x = p.x - p0.x; d1y = p.y - p0.y;
+            d2x = p2.x - p.x; d2y = p2.y - p.y;
+            double L1 = System.Math.Sqrt(d1x * d1x + d1y * d1y);
+            double L2 = System.Math.Sqrt(d2x * d2x + d2y * d2y);
+            if (L1 < 1e-9 || L2 < 1e-9)
+            {
+                n1x = 0; n1y = hw;
+                L = new Vec2(p.x + n1x, p.y + n1y);
+                Rt = new Vec2(p.x - n1x, p.y - n1y);
+                return;
+            }
+            n1x = -d1y / L1 * hw; n1y = d1x / L1 * hw;
+            n2x = -d2y / L2 * hw; n2y = d2x / L2 * hw;
+
+            double den = d1x * d2y - d1y * d2x;
+            if (System.Math.Abs(den) > 1e-10)
+            {
+                // 左偏移线: (p0+n1)+t*d1 ；(p+n2)+s*d2
+                double qx = (p.x + n2x) - (p0.x + n1x);
+                double qy = (p.y + n2y) - (p0.y + n1y);
+                double t = (qx * d2y - qy * d2x) / den;
+                var ml = new Vec2(p0.x + n1x + d1x * t, p0.y + n1y + d1y * t);
+                // 右偏移线: (p0-n1)+t*d1 ；(p-n2)+s*d2
+                double qx2 = (p.x - n2x) - (p0.x - n1x);
+                double qy2 = (p.y - n2y) - (p0.y - n1y);
+                double t2 = (qx2 * d2y - qy2 * d2x) / den;
+                var mr = new Vec2(p0.x - n1x + d1x * t2, p0.y - n1y + d1y * t2);
+
+                double dl = System.Math.Sqrt((ml.x - p.x) * (ml.x - p.x) + (ml.y - p.y) * (ml.y - p.y));
+                double dr = System.Math.Sqrt((mr.x - p.x) * (mr.x - p.x) + (mr.y - p.y) * (mr.y - p.y));
+                if (dl <= hw * 3.0 && dr <= hw * 3.0) { L = ml; Rt = mr; return; }
+            }
+
+            double ax = n1x + n2x, ay = n1y + n2y;
+            double al = System.Math.Sqrt(ax * ax + ay * ay);
+            if (al < 1e-9) { ax = n1x; ay = n1y; al = System.Math.Sqrt(ax * ax + ay * ay); }
+            double sx = ax / al * hw, sy = ay / al * hw;
+            L = new Vec2(p.x + sx, p.y + sy);
+            Rt = new Vec2(p.x - sx, p.y - sy);
+        }
+
+        // 半圆端帽：复用带面端边的两个顶点(leftIdx/rightIdx)，只在带面【外侧】补扇形。
+        // 与带面零面积重叠 → 端点不会出现 alpha 叠加；圆头仍是几何本身的一部分。
+        static void AddEndCap(List<Vector3> vs, List<int> ts, Vec2 center, Vec2 dir,
+                              float radius, int sides, double R, int leftIdx, int rightIdx, bool atStart)
+        {
+            double dx = dir.x, dy = dir.y;
+            double len = System.Math.Sqrt(dx * dx + dy * dy);
+            if (len < 1e-9) { dx = 0; dy = 1; len = 1; }
+            double ux = dx / len, uy = dy / len;
+            double nx = -uy * radius, ny = ux * radius;      // 左侧法线方向（起点端边的左点）
+            double theta = System.Math.Atan2(ny, nx);
+            double a0 = atStart ? theta : theta + System.Math.PI;
+
             int c = vs.Count;
-            vs.Add(To3Cap(ClampBelow(center, R)));
-            for (int i = 0; i < sides; i++)
+            vs.Add(To3(ClampBelow(center, R)));
+            int firstRim = vs.Count;
+            for (int k = 1; k < sides; k++)
             {
-                double a = System.Math.PI * 2.0 * i / sides;
-                var p = new Vec2(center.x + (float)(System.Math.Cos(a) * radius),
-                                 center.y + (float)(System.Math.Sin(a) * radius));
-                vs.Add(To3Cap(ClampBelow(p, R)));
+                double ang = a0 + System.Math.PI * k / sides;
+                var p = new Vec2(center.x + System.Math.Cos(ang) * radius,
+                                 center.y + System.Math.Sin(ang) * radius);
+                vs.Add(To3(ClampBelow(p, R)));
             }
-            for (int i = 0; i < sides; i++)
+
+            int prev = atStart ? leftIdx : rightIdx;
+            for (int k = 1; k < sides; k++)
             {
-                ts.Add(c); ts.Add(c + 1 + i); ts.Add(c + 1 + (i + 1) % sides);
+                ts.Add(c); ts.Add(prev); ts.Add(firstRim + k - 1);
+                prev = firstRim + k - 1;
             }
+            ts.Add(c); ts.Add(prev); ts.Add(atStart ? rightIdx : leftIdx);
         }
 
         static void ApplyMesh(GameObject container, List<Vector3> vs, List<int> ts, Material m)
@@ -277,6 +336,8 @@ namespace SFSCave
                 mr.sortingOrder = SortingOrder;
                 tf = child.transform;
             }
+            var renderer = tf.GetComponent<MeshRenderer>();
+            if (renderer != null) { renderer.sortingLayerName = "Default"; renderer.sortingOrder = SortingOrder; }
             var mesh = tf.GetComponent<MeshFilter>().sharedMesh;
             if (mesh == null) { mesh = new Mesh(); tf.GetComponent<MeshFilter>().sharedMesh = mesh; }
             mesh.Clear();
@@ -286,9 +347,6 @@ namespace SFSCave
             mesh.RecalculateBounds();
         }
 
-        // 每帧把容器摆到行星中心的渲染帧坐标。返回是否成功。
-        // 优先从 collider chunk transform 反推（旧 mod 已验证的量级正确方式），
-        // 失败再退回日心系换算。
         public static bool Follow(GameObject container, Planet planet)
         {
             if (container == null || planet == null) return false;

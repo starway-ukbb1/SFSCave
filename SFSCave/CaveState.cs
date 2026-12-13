@@ -15,6 +15,8 @@ namespace SFSCave
         static readonly Dictionary<string, Stroke> pending = new Dictionary<string, Stroke>();
         static readonly Dictionary<string, bool> fullCustom = new Dictionary<string, bool>();
 
+        static readonly Dictionary<string, List<Stroke>> undone = new Dictionary<string, List<Stroke>>();
+
         public static bool suppressPan;      // brush dragging active -> eat PlayerController.OnDrag
         public static bool enabled = true;   // master switch
 
@@ -68,11 +70,77 @@ namespace SFSCave
             pending.Remove(k);
         }
         public static void CancelStroke(Planet p) { pending.Remove(Key(p)); }
+
+        // 存档加载：整体替换该星球笔画，清空撤销栈。
+        public static void ReplaceStrokes(Planet p, List<Stroke> list)
+        {
+            var k = Key(p);
+            strokes[k] = list != null ? new List<Stroke>(list) : new List<Stroke>();
+            if (undone.ContainsKey(k)) undone[k].Clear();
+        }
+
+        // 撤销最后一笔已提交的笔画：从 strokes 尾弹出，压入 undone。返回被撤销的笔（无则 null）。
+        public static Stroke UndoLast(Planet p)
+        {
+            var list = Strokes(p);
+            if (list.Count == 0) return null;
+            var s = list[list.Count - 1];
+            list.RemoveAt(list.Count - 1);
+            var k = Key(p);
+            if (!undone.TryGetValue(k, out var u)) { u = new List<Stroke>(); undone[k] = u; }
+            u.Add(s);
+            return s;
+        }
+
+        // 重做：从 undone 尾弹出，加回 strokes。返回恢复的笔（无可重做则 null）。
+        public static Stroke RedoLast(Planet p)
+        {
+            var k = Key(p);
+            if (!undone.TryGetValue(k, out var u) || u.Count == 0) return null;
+            var s = u[u.Count - 1];
+            u.RemoveAt(u.Count - 1);
+            Strokes(p).Add(s);
+            return s;
+        }
+
+        public static int UndoCount(Planet p)
+        {
+            return Strokes(p).Count;
+        }
+        public static int RedoCount(Planet p)
+        {
+            var k = Key(p);
+            return undone.TryGetValue(k, out var u) ? u.Count : 0;
+        }
+
+        public static bool WouldBury(Vec2 pos, Stroke s)
+        {
+            if (s == null || s.points == null || s.points.Count == 0) return false;
+            double hw = s.HalfThickness > 0 ? s.HalfThickness : Config.halfThickness;
+            if (s.points.Count == 1)
+                return CaveGeometry.DistPtSeg(pos.x, pos.y, s.points[0], s.points[0]) <= hw;
+            for (int i = 0; i + 1 < s.points.Count; i++)
+                if (CaveGeometry.DistPtSeg(pos.x, pos.y, s.points[i], s.points[i + 1]) <= hw)
+                    return true;
+            return false;
+        }
+
+        // 取得最后一笔（供撤销前做填埋判定，不修改状态）。
+        public static Stroke PeekLast(Planet p)
+        {
+            var list = Strokes(p);
+            return list.Count == 0 ? null : list[list.Count - 1];
+        }
+
         public static int PendingCount(Planet p)
         {
             return pending.TryGetValue(Key(p), out var s) ? s.points.Count : 0;
         }
-        public static void Clear(Planet p) { Strokes(p).Clear(); pending.Remove(Key(p)); fullCustom[Key(p)] = false; }
+        public static void Clear(Planet p)
+        {
+            Strokes(p).Clear(); pending.Remove(Key(p)); fullCustom[Key(p)] = false;
+            var k = Key(p); if (undone.ContainsKey(k)) undone[k].Clear();
+        }
 
         // Monotonic version of the stroke set (count + total points), for viz dirty-check.
         public static int Version(Planet p)
@@ -110,10 +178,6 @@ namespace SFSCave
             return list;
         }
 
-        // ---- 全周常驻自建描边容器 ----
-        // 原生 chunk 按需加载（玩家附近 ±半径+5m），火箭高速冲过未加载区时那里没有任何
-        // PolygonCollider2D；若自建描边挂在 chunk 子物体下会一起消失。定稿 D2 要求自建
-        // 描边绕开按需加载，故洞壁/补偿弧改挂到一个全周常驻容器，每帧跟随行星中心。
         static readonly Dictionary<string, GameObject> edgeRoots = new Dictionary<string, GameObject>();
         public static GameObject EdgeRoot(Planet p)
         {

@@ -5,14 +5,7 @@ using UnityEngine;
 
 namespace SFSCave
 {
-    // 海洋水体（地下模式剖面）：从海平面 R 填到真实海底(rSurf<R)，逐点 quad 生成扇带，
-    // 深度渐变顶点色。移植自旧 mod CaveShape.BuildOceanBodyMesh + CaveDebugViz.OceanBodyMaterial。
-    //
-    // ★ 2026-12-13 重写为「玩家窗口 + 高密度」采样（复刻旧 mod 行为）：
-    //   旧 mod 按 chunk 采样，顶点密度=游戏 verticeSize(2m)，海岸线精细；
-    //   之前全周 2880 点 = 687m/点，海岸线被拉成几百米的长斜坡 → 水带"爬上岸"。
-    //   现在只画玩家角度 ±WINDOW_DEG 的窗口，窗口内按 STEP_M 采样，玩家移动时低频重建。
-    //   判据 h<0（a=R+h<R），与旧 mod / 实机 CSV 逐点同源，消除 oceanMask 0.8% 浅滩误判。
+
     public static class CaveOcean
     {
         const string ChildName = "CaveOcean.Body";

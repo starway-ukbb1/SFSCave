@@ -10,7 +10,8 @@ namespace SFSCave
     // F9 切换。三种颜色：
     //   青色 = 自建 EdgeCollider2D（洞壁 U 形 + 补偿弧）
     //   品红 = 原生 PolygonCollider2D 地表段（高度场碰撞边界，points[1..11]）
-    //   橙色 = 笔迹（CaveStrokeViz 已有）
+    //   橙色 = 自建碰撞矩形（含岩石侧外扩 2m）—— 查空气碰撞时看实体带有没有侵入洞腔
+    //   笔迹本身仍由 CaveStrokeViz 叠加显示
     // 所有点还原成行星本地坐标（collider 局部 + chunk offset），与笔迹同系。
     // 线宽必须远小于段长：原生地表点间距约 2m，自建端帽弧段可低到 ~1m，
     // 用 4m 宽会把每段画成径向辐条（放射梳齿），故两种线都用 0.3m 半宽。
@@ -19,7 +20,7 @@ namespace SFSCave
         public static bool Enabled;
         const string ChildName = "CaveDebug.Colliders";
         const float Z = -2f; // 比笔迹(-1)更靠前
-        static Material coreMat, auxMat, bridgeMat;
+        static Material coreMat, auxMat, bridgeMat, expandMat;
 
         static Material MakeMat(Color c)
         {
@@ -71,13 +72,15 @@ namespace SFSCave
             mesh.RecalculateBounds();
         }
 
-        // 重建 debug 网格。三色：青=洞壁(wallLines) 黄=补偿弧(bridgeLines) 品红=原生高度场(coreLines)
-        public static void Rebuild(GameObject container, List<List<Vec2>> coreLines, List<List<Vec2>> wallLines, List<List<Vec2>> bridgeLines)
+        // 重建 debug 网格。四色：青=洞壁 黄=补偿弧 品红=原生高度场 橙=外扩后的实体碰撞矩形
+        public static void Rebuild(GameObject container, List<List<Vec2>> coreLines,
+            List<List<Vec2>> wallLines, List<List<Vec2>> bridgeLines, List<List<Vec2>> expandLines)
         {
             if (container == null) return;
             if (coreMat == null) coreMat = MakeMat(new Color(0.2f, 0.9f, 0.95f, 0.9f)); // 青=洞壁
             if (auxMat == null) auxMat = MakeMat(new Color(1f, 0.2f, 0.8f, 0.9f));       // 品红=原生高度场
             if (bridgeMat == null) bridgeMat = MakeMat(new Color(1f, 0.85f, 0.1f, 0.95f)); // 黄=补偿弧
+            if (expandMat == null) expandMat = MakeMat(new Color(1f, 0.45f, 0.05f, 0.95f)); // 橙=外扩实体带
 
             // 半宽 0.3m（全宽 0.6m），远小于段长，避免径向辐条。
             var cv = new List<Vector3>(); var ct = new List<int>();
@@ -86,10 +89,14 @@ namespace SFSCave
             foreach (var line in bridgeLines) AddPolyline(bv, bt, line, 0.3f);
             var av = new List<Vector3>(); var at = new List<int>();
             foreach (var line in coreLines) AddPolyline(av, at, line, 0.3f);
+            var ev = new List<Vector3>(); var et = new List<int>();
+            if (expandLines != null)
+                foreach (var line in expandLines) AddPolyline(ev, et, line, 0.3f);
 
             ApplyMeshNamed(container, "CaveDebug.Core", cv, ct, coreMat);     // 青=洞壁
             ApplyMeshNamed(container, "CaveDebug.Bridge", bv, bt, bridgeMat); // 黄=补偿弧
             ApplyMeshNamed(container, "CaveDebug.Aux", av, at, auxMat);       // 品红=高度场
+            ApplyMeshNamed(container, "CaveDebug.Expand", ev, et, expandMat); // 橙=外扩实体带
         }
 
         static void ApplyMeshNamed(GameObject container, string name, List<Vector3> vs, List<int> ts, Material mat)
@@ -122,6 +129,7 @@ namespace SFSCave
             var a = container.transform.Find("CaveDebug.Core"); if (a != null) Object.Destroy(a.gameObject);
             var b = container.transform.Find("CaveDebug.Aux"); if (b != null) Object.Destroy(b.gameObject);
             var c = container.transform.Find("CaveDebug.Bridge"); if (c != null) Object.Destroy(c.gameObject);
+            var d = container.transform.Find("CaveDebug.Expand"); if (d != null) Object.Destroy(d.gameObject);
         }
     }
 }

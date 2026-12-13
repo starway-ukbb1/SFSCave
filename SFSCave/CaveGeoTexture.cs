@@ -4,16 +4,7 @@ using UnityEngine;
 
 namespace SFSCave
 {
-    // 地下分层贴图：地壳 / 地幔 / 地核，程序化生成。
-    //
-    // 为什么自己生成：原生 TerrainTexture 里只有 planetTexture（星球图）和
-    // A/B/C 三张平铺地表贴图，没有任何"地下"专用图。VoxelCave 是另一个 mod 的资源，
-    // 我们不该也不该依赖它。所以按行星半径现生成。
-    //
-    // 尺度：游戏是现实的 1/20。
-    //   地球真实半径 6371km → 游戏 318.5km（实测 Earth 315km，吻合）
-    // 真实分层占半径比例：地壳 0~0.55%，地幔 0.55%~45.4%，地核 45.4%~100%。
-    // 小天体（月球级）基本不分异：壳相对厚得多、核很小甚至没有 —— 所以按半径插值。
+
     public static class CaveGeoTexture
     {
         public const int Crust = 0;

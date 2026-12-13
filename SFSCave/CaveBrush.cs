@@ -8,13 +8,10 @@ using CaveGeom;
 
 namespace SFSCave
 {
-    // F8 同款屏幕固定像素笔刷（移植旧 mod CaveBrush）。
-    //   F8 开关挖掘模式 → 屏幕圆环（闲置黄/挖掘红）→ 按住左键开挖 → 松手 commit + 重建描边。
-    //   屏幕像素半径换算世界半厚度（整笔固定）；插值补点保证胶囊连续。
-    // 坐标链：鼠标屏幕点 → 相机射线 → z=0 平面 → 减去行星中心(渲染帧) → 行星本地坐标(米)。
+
     public class CaveBrush : MonoBehaviour
     {
-        // ---- 配置（与旧 mod 一致）----
+
         const KeyCode ToggleKey = KeyCode.F8;
         const float BrushPixelRadius = 28f;
         static readonly Color ColorIdle = new Color(1f, 0.85f, 0.2f, 0.85f);
@@ -39,14 +36,108 @@ namespace SFSCave
         GameObject vizRoot;
         int vizVersion = -1;
         Planet oceanPlanet; // 上次重建水体的行星（换星球时重建）
+        Planet savePlanet;  // 上次加载存档的行星（换星球时加载）
 
         // 挖掘模式开启时屏蔽相机拖拽平移。
         public static bool SuppressPan;
+        static CaveBrush instance;
+        void Awake() { instance = this; }
+
+        void OnGUI() { if (CaveState.enabled) CavePanel.OnGUI(); }
 
         void Update()
         {
             try { Tick(); }
             catch (Exception e) { Debug.LogWarning("[SFSCave] CaveBrush.Tick: " + e.Message); }
+        }
+
+        // ---- 面板请求处理（由 CavePanel 按钮调用）----
+        // 面板按钮：挖掘模式开关（原 F8）
+        public static void RequestToggleBrush()
+        {
+            var brush = instance;
+            if (brush == null) return;
+            brush.active = !brush.active;
+            CavePanel.brushActive = brush.active;
+            SuppressPan = brush.active;
+            CaveState.suppressPan = SuppressPan;
+            if (!brush.active) brush.AbortStroke();
+            CavePanel.Toast(brush.active ? "挖掘模式：开" : "挖掘模式：关");
+            Debug.Log("[SFSCave] 挖掘模式: " + (brush.active ? "开（左键开挖）" : "关"));
+        }
+
+        // 面板按钮：碰撞诊断开关（原 F9）
+        public static void RequestToggleDebug()
+        {
+            CaveDebug.Enabled = !CaveDebug.Enabled;
+            CavePanel.debugActive = CaveDebug.Enabled;
+            var brush = instance;
+            if (brush == null) return;
+            if (brush.vizRoot == null)
+            {
+                brush.vizRoot = new GameObject("CaveStrokeViz.Root");
+                UnityEngine.Object.DontDestroyOnLoad(brush.vizRoot);
+            }
+            if (brush.planet == null) return;
+            CaveStrokeViz.Follow(brush.vizRoot, brush.planet);
+            if (CaveDebug.Enabled)
+            {
+                CaveBuilder.CollectColliderGeometry(brush.planet, out var core, out var aux, out var bridges, out var expand);
+                CaveDebug.Rebuild(brush.vizRoot, core, aux, bridges, expand);
+                Debug.Log($"[SFSCave] collider debug 开: core线={core.Count} aux线={aux.Count}");
+            }
+            else CaveDebug.Clear(brush.vizRoot);
+            CavePanel.Toast(CaveDebug.Enabled ? "碰撞诊断：开" : "碰撞诊断：关");
+        }
+
+        public static void RequestUndo()
+        {
+            var brush = instance;
+            if (brush == null || brush.planet == null) return;
+            var p = brush.planet;
+            var last = CaveState.PeekLast(p);
+            if (last == null) return;
+
+            var loc = WorldView.main != null ? WorldView.main.ViewLocation : null;
+            if (loc != null && loc.planet == p)
+            {
+                var rp = new Vec2(loc.position.x, loc.position.y);
+                if (CaveState.WouldBury(rp, last))
+                {
+                    CavePanel.Toast("拒绝撤销：火箭在该洞内，撤销会将其填埋");
+                    Debug.Log("[SFSCave] undo rejected: rocket inside stroke");
+                    return;
+                }
+            }
+            CaveState.UndoLast(p);
+            CaveBuilder.Rebuild(p);
+            brush.vizVersion = -1;
+            CaveSave.Save(p);
+            CavePanel.Toast("已撤销一笔");
+        }
+
+        public static void RequestRedo()
+        {
+            var brush = instance;
+            if (brush == null || brush.planet == null) return;
+            var p = brush.planet;
+            if (CaveState.RedoLast(p) == null) { CavePanel.Toast("无可重做"); return; }
+            CaveBuilder.Rebuild(p);
+            brush.vizVersion = -1;
+            CaveSave.Save(p);
+            CavePanel.Toast("已重做一笔");
+        }
+
+        public static void RequestClear()
+        {
+            var brush = instance;
+            if (brush == null || brush.planet == null) return;
+            var p = brush.planet;
+            CaveState.Clear(p);
+            CaveBuilder.Rebuild(p);
+            brush.vizVersion = -1;
+            CaveSave.Save(p);
+            CavePanel.Toast("已清空所有笔画");
         }
 
         void Tick()
@@ -55,12 +146,22 @@ namespace SFSCave
 
             var view = WorldView.main != null ? WorldView.main.ViewLocation : null;
             planet = view != null ? view.planet : null;
-            if (planet == null) { SetVisible(false); return; }
+            if (planet == null) { SetVisible(false); CavePanel.currentPlanet = null; return; }
+
+            // 换星球：从磁盘加载该星球笔画（若从未挖过则保持空）。存档是收笔自动写。
+            if (planet != savePlanet)
+            {
+                savePlanet = planet;
+                CaveSave.Load(planet);
+                vizVersion = -1;
+                CaveBuilder.Rebuild(planet);
+            }
+            CavePanel.currentPlanet = planet;
 
             // 彩色轨迹：容器跟随行星中心，笔画变化时重建（纯视觉层）
             if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
             CaveStrokeViz.Follow(vizRoot, planet);
-            // ★ 全周常驻描边容器每帧跟随行星中心：洞壁碰撞不依赖 chunk 加载。
+
             CaveBuilder.FollowEdgeRoot(planet);
             // 海洋水体：每帧跟随中心 + 地下模式显隐；换星球时清缓存（Tick 内部按玩家窗口重建）。
             if (planet != oceanPlanet) { oceanPlanet = planet; CaveOcean.Clear(); }
@@ -68,29 +169,9 @@ namespace SFSCave
             // 地下地层材质：进地下换分层贴图，出地表恢复原图（边沿切换）。
             CaveStrata.Tick(planet);
 
-            // F8 切换挖掘模式
-            if (Input.GetKeyDown(ToggleKey))
-            {
-                active = !active;
-                SuppressPan = active;
-                CaveState.suppressPan = SuppressPan;
-                if (!active) AbortStroke();
-                Debug.Log("[SFSCave] 挖掘模式: " + (active ? "开（左键开挖）" : "关"));
-            }
-            // F9 切换 collider debug（画真实碰撞几何，对比笔迹对位）
-            if (Input.GetKeyDown(KeyCode.F9))
-            {
-                CaveDebug.Enabled = !CaveDebug.Enabled;
-                if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
-                CaveStrokeViz.Follow(vizRoot, planet);
-                if (CaveDebug.Enabled)
-                {
-                    CaveBuilder.CollectColliderGeometry(planet, out var core, out var aux, out var bridges);
-                    CaveDebug.Rebuild(vizRoot, core, aux, bridges);
-                    Debug.Log($"[SFSCave] collider debug 开: core线={core.Count} aux线={aux.Count} chunk数={CaveState.Chunks(planet).Count}");
-                }
-                else CaveDebug.Clear(vizRoot);
-            }
+            // 快捷键仍保留，但功能已统一走面板方法
+            if (Input.GetKeyDown(ToggleKey)) RequestToggleBrush();
+            if (Input.GetKeyDown(KeyCode.F9)) RequestToggleDebug();
             if (!active) { SetVisible(false); RebuildVizIfNeeded(); return; }
 
             Camera cam = Camera.main;
@@ -144,8 +225,8 @@ namespace SFSCave
                 foreach (var ck in chunks) sig = unchecked(sig * 31 + (ck.go == null ? 0 : ck.go.GetInstanceID()));
                 if (sig != debugChunkSig || v != vizVersion)
                 {
-                    CaveBuilder.CollectColliderGeometry(planet, out var core, out var aux, out var bridges);
-                    CaveDebug.Rebuild(vizRoot, core, aux, bridges);
+                    CaveBuilder.CollectColliderGeometry(planet, out var core, out var aux, out var bridges, out var expand);
+                    CaveDebug.Rebuild(vizRoot, core, aux, bridges, expand);
                     debugChunkSig = sig;
                 }
             }
@@ -167,10 +248,6 @@ namespace SFSCave
             return true;
         }
 
-        // 当前行星中心（渲染帧坐标），必须与相机射线交点【同帧】。
-        // positionOffset 由 ViewLocation.position 驱动，是相对"当前观察行星"的偏移，非日心基准。
-        // 当前行星中心 = ToLocalPosition(default) = -positionOffset。
-        // 用 GetSolarSystemPosition() 会把日心值(≈1e9)减相对偏移 → 荒谬值（实测 74 亿米）。
         static bool TryGetPlanetCenter(Planet planet, out Vector2 center)
         {
             center = Vector2.zero;
@@ -256,16 +333,15 @@ namespace SFSCave
             if (TryGetPlanetCenter(planet, out var cc)) centerInfo = $"中心=({cc.x:F0},{cc.y:F0}) mag={Math.Sqrt(cc.x * cc.x + cc.y * cc.y):F0}";
             Debug.Log($"[SFSCave] 收笔: {pts}点 hw={strokeHalfThickness:F1}m {depthInfo} {centerInfo} 累计笔={CaveState.Strokes(planet).Count}");
             CaveState.CommitStroke(planet);
+            CaveSave.Save(planet);       // ★ 收笔自动存档（按 codeName 分桶写盘）
             CaveBuilder.Rebuild(planet); // pointerup 一次性重建（并集已缓存到 CachedWalls）
-            // ★ 收笔后把预览刷新为【底层并集结果】：端帽是轮廓一部分、天然完整，且与碰撞同源。
-            if (vizRoot != null) CaveStrokeViz.RebuildFromUnion(vizRoot, planet);
+
+            vizVersion = -1; // 让 RebuildVizIfNeeded 下一帧用逐笔 Rebuild 重建
             if (CaveDebug.Enabled && vizRoot != null)
             {
-                CaveBuilder.CollectColliderGeometry(planet, out var core2, out var aux2, out var bridges2);
-                CaveDebug.Rebuild(vizRoot, core2, aux2, bridges2);
+                CaveBuilder.CollectColliderGeometry(planet, out var core2, out var aux2, out var bridges2, out var expand2);
+                CaveDebug.Rebuild(vizRoot, core2, aux2, bridges2, expand2);
             }
-            // 设成当前版本：下一帧 RebuildVizIfNeeded 不再用逐笔扩带覆盖并集预览。
-            vizVersion = CaveState.Version(planet);
         }
 
         void AbortStroke() { CaveState.CancelStroke(planet); vizVersion = -1; }
