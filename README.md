@@ -18,7 +18,7 @@
 1. 把 `dist/SFSCave.dll` 和 `dist/CaveGeom.dll` 复制到游戏目录 `Mods/SFSCave/`。
 2. 启动游戏并进入一个星球，用面板或 F8 打开挖掘模式，左键拖动挖洞。
 
-依赖：Harmony（游戏自带）、Unity Mod Loader。目标游戏：Spaceflight Simulator 1.7。
+依赖：Harmony（游戏自带）、Unity Mod Loader。**最低游戏版本：1.6**（Mod 版本 1.6.0）。目标游戏：Spaceflight Simulator 1.7。
 
 ## 操作
 

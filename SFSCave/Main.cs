@@ -160,10 +160,10 @@ namespace SFSCave
 
         public override string ModNameID => "SFSCaveReboot";
         public override string DisplayName => "SFS Cave (Reboot)";
-        public override string Author => "independent";
-        public override string ModVersion => "1.0.0";
-        public override string MinimumGameVersionNecessary => "1.0";
+        public override string Author => "starway";
+        public override string ModVersion => "1.6.0";
+        public override string MinimumGameVersionNecessary => "1.6";
         public override string Description =>
-            "Union-based capsule wall edges: strokes are cavities, light stops at first wall, D3 one-way full-custom switch.";
+            "Dig playable underground caves with union-based wall collision, native terrain and ocean cross-sections, strokes save/undo and a draggable panel.";
     }
 }

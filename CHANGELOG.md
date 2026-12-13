@@ -36,6 +36,7 @@
 
 ### 发布内容
 
+- Mod 版本 `1.6.0`，最低游戏版本 `1.6`，作者 `starway`。
 - `SFSCave/`：mod 源码。
 - `CaveGeom/`：几何库源码。
 - `dist/`：预编译 `SFSCave.dll` 与 `CaveGeom.dll`。
