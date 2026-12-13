@@ -15,8 +15,8 @@
 
 ## 安装
 
-1. 把 `dist/SFSCave.dll` 和 `dist/CaveGeom.dll` 复制到游戏目录 `Mods/SFSCave/`。
-2. 启动游戏并进入一个星球，用面板或 F8 打开挖掘模式，左键拖动挖洞。
+1. 把 `dist/SFSCave.dll` 复制到游戏目录 `Mods/SFSCave/`（只需这一个 DLL）。
+2. 启动游戏并进入一个星球，用面板上的“挖掘”按钮打开挖掘模式，左键拖动挖洞。
 
 依赖：Harmony（游戏自带）、Unity Mod Loader。**最低游戏版本：1.6**（Mod 版本 1.6.0）。目标游戏：Spaceflight Simulator 1.7。
 
@@ -26,9 +26,9 @@
 | --- | --- |
 | 面板上排 | 撤销 / 重做 / 清空 |
 | 面板下排 | 挖掘开关 / 碰撞线显示开关 |
-| F8 | 切换挖掘模式 |
-| F9 | 切换碰撞线显示 |
 | 左键拖动 | 挖洞（挖掘模式开启时） |
+
+不绑定任何快捷键，所有开关都通过面板按钮操作。
 
 面板标题栏可拖动。
 
@@ -40,13 +40,13 @@
 dotnet build SFSCave/SFSCave.csproj -p:GameDir="你的游戏安装目录"
 ```
 
-产物在 `SFSCave/bin/Debug/netstandard2.1/`，与 `CaveGeom.dll` 一同放入 `Mods/SFSCave/`。
+产物只有一个 `SFSCave.dll`（`CaveGeom/` 下的几何源码已编入其中），放入 `Mods/SFSCave/` 即可。
 
 ## 项目结构
 
 - `SFSCave/` — mod 主程序（Harmony patches、笔刷、面板、水体、轨迹预览）
-- `CaveGeom/` — 独立几何库（胶囊轮廓、多边形并集、地表裁剪、首墙查询）
-- `dist/` — 预编译 DLL
+- `CaveGeom/` — 几何库源码（胶囊轮廓、多边形并集、地表裁剪、首墙查询），编译时并入主 DLL
+- `dist/` — 预编译的单个 `SFSCave.dll`
 - `CHANGELOG.md` — 更新记录
 
 ## 许可

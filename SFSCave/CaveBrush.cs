@@ -8,11 +8,12 @@ using CaveGeom;
 
 namespace SFSCave
 {
-
+    // 屏幕固定像素笔刷：面板开关挖掘模式 → 屏幕圆环（闲置黄/挖掘红）→ 按住左键开挖 → 松手 commit + 重建描边。
+    //   屏幕像素半径换算世界半厚度（整笔固定）；插值补点保证胶囊连续。
+    // 坐标链：鼠标屏幕点 → 相机射线 → z=0 平面 → 减去行星中心(渲染帧) → 行星本地坐标(米)。
     public class CaveBrush : MonoBehaviour
     {
-
-        const KeyCode ToggleKey = KeyCode.F8;
+        // ---- 配置（与旧 mod 一致）----
         const float BrushPixelRadius = 28f;
         static readonly Color ColorIdle = new Color(1f, 0.85f, 0.2f, 0.85f);
         static readonly Color ColorDig = new Color(1f, 0.25f, 0.15f, 0.95f);
@@ -97,7 +98,7 @@ namespace SFSCave
             var p = brush.planet;
             var last = CaveState.PeekLast(p);
             if (last == null) return;
-
+            // ★ 拒绝判据（最简几何）：火箭在待撤销笔的洞腔胶囊内 → 撤销会填埋火箭 → 拒绝。
             var loc = WorldView.main != null ? WorldView.main.ViewLocation : null;
             if (loc != null && loc.planet == p)
             {
@@ -161,7 +162,7 @@ namespace SFSCave
             // 彩色轨迹：容器跟随行星中心，笔画变化时重建（纯视觉层）
             if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
             CaveStrokeViz.Follow(vizRoot, planet);
-
+            // ★ 全周常驻描边容器每帧跟随行星中心：洞壁碰撞不依赖 chunk 加载。
             CaveBuilder.FollowEdgeRoot(planet);
             // 海洋水体：每帧跟随中心 + 地下模式显隐；换星球时清缓存（Tick 内部按玩家窗口重建）。
             if (planet != oceanPlanet) { oceanPlanet = planet; CaveOcean.Clear(); }
@@ -169,9 +170,7 @@ namespace SFSCave
             // 地下地层材质：进地下换分层贴图，出地表恢复原图（边沿切换）。
             CaveStrata.Tick(planet);
 
-            // 快捷键仍保留，但功能已统一走面板方法
-            if (Input.GetKeyDown(ToggleKey)) RequestToggleBrush();
-            if (Input.GetKeyDown(KeyCode.F9)) RequestToggleDebug();
+            // 所有开关只走面板按钮，不绑定快捷键
             if (!active) { SetVisible(false); RebuildVizIfNeeded(); return; }
 
             Camera cam = Camera.main;
@@ -248,6 +247,10 @@ namespace SFSCave
             return true;
         }
 
+        // 当前行星中心（渲染帧坐标），必须与相机射线交点【同帧】。
+        // positionOffset 由 ViewLocation.position 驱动，是相对"当前观察行星"的偏移，非日心基准。
+        // 当前行星中心 = ToLocalPosition(default) = -positionOffset。
+        // 用 GetSolarSystemPosition() 会把日心值(≈1e9)减相对偏移 → 荒谬值（实测 74 亿米）。
         static bool TryGetPlanetCenter(Planet planet, out Vector2 center)
         {
             center = Vector2.zero;
@@ -335,7 +338,9 @@ namespace SFSCave
             CaveState.CommitStroke(planet);
             CaveSave.Save(planet);       // ★ 收笔自动存档（按 codeName 分桶写盘）
             CaveBuilder.Rebuild(planet); // pointerup 一次性重建（并集已缓存到 CachedWalls）
-
+            // ★ 收笔后统一走逐笔扩带预览（与拖笔刷同一套）。曾试 RebuildFromUnion(并集填充)，
+            //   但收笔后轨迹会消失（并集链顶点/渲染时机问题），逐笔版已验证稳定且端帽已修(Cull Off+Z)。
+            //   碰撞层仍由并集(UnionByClipping)生成，语义不丢。
             vizVersion = -1; // 让 RebuildVizIfNeeded 下一帧用逐笔 Rebuild 重建
             if (CaveDebug.Enabled && vizRoot != null)
             {

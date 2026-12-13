@@ -11,6 +11,9 @@
     <!-- 构建时传入：-p:GameDir="你的游戏安装目录"，仓库内不保存任何本机绝对路径 -->
     <GameDir Condition="'$(GameDir)' == ''">$(SFSCaveGameDir)</GameDir>
   </PropertyGroup>
+  <Target Name="CheckGameDir" BeforeTargets="ResolveReferences">
+    <Error Condition="'$(GameDir)' == ''" Text="请先指定游戏目录：dotnet build -p:GameDir=&quot;你的游戏安装目录&quot;" />
+  </Target>
   <ItemGroup>
     <Compile Include="*.cs" />
   </ItemGroup>
@@ -19,12 +22,10 @@
     <EmbeddedResource Include="Icons\redo.png"><LogicalName>SFSCave.Icons.redo.png</LogicalName></EmbeddedResource>
     <EmbeddedResource Include="Icons\clear.png"><LogicalName>SFSCave.Icons.clear.png</LogicalName></EmbeddedResource>
   </ItemGroup>
+  <!-- 几何库源码直接编入 SFSCave.dll：mod 只发布单个 DLL -->
   <ItemGroup>
-    <ProjectReference Include="../CaveGeom/CaveGeom.csproj" />
+    <Compile Include="../CaveGeom/*.cs" />
   </ItemGroup>
-  <Target Name="CheckGameDir" BeforeTargets="ResolveReferences">
-    <Error Condition="'$(GameDir)' == ''" Text="请先指定游戏目录：dotnet build -p:GameDir=&quot;你的游戏安装目录&quot;" />
-  </Target>
   <ItemGroup>
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\Assembly-CSharp.dll</HintPath>
