@@ -34,13 +34,13 @@
 
 ## 从源码编译
 
-需要 .NET SDK。仓库不保存任何本机游戏路径，构建时通过 `GameDir` 传入游戏安装目录：
+需要 .NET SDK。构建时通过 `GameDir` 传入游戏安装目录：
 
 ```
 dotnet build SFSCave/SFSCave.csproj -p:GameDir="你的游戏安装目录"
 ```
 
-产物只有一个 `SFSCave.dll`（`CaveGeom/` 下的几何源码已编入其中），放入 `Mods/SFSCave/` 即可。
+产物 `SFSCave.dll`
 
 ## 项目结构
 
