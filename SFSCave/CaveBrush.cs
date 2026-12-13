@@ -338,9 +338,7 @@ namespace SFSCave
             CaveState.CommitStroke(planet);
             CaveSave.Save(planet);       // ★ 收笔自动存档（按 codeName 分桶写盘）
             CaveBuilder.Rebuild(planet); // pointerup 一次性重建（并集已缓存到 CachedWalls）
-            // ★ 收笔后统一走逐笔扩带预览（与拖笔刷同一套）。曾试 RebuildFromUnion(并集填充)，
-            //   但收笔后轨迹会消失（并集链顶点/渲染时机问题），逐笔版已验证稳定且端帽已修(Cull Off+Z)。
-            //   碰撞层仍由并集(UnionByClipping)生成，语义不丢。
+            // 收笔后仍走逐笔扩带预览；碰撞层由并集(UnionByClipping)生成。
             vizVersion = -1; // 让 RebuildVizIfNeeded 下一帧用逐笔 Rebuild 重建
             if (CaveDebug.Enabled && vizRoot != null)
             {

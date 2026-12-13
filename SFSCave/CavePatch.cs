@@ -102,8 +102,8 @@ namespace SFSCave
         // ---- P6: Water_Rocket.FixedUpdate prefix ----
         // 海下洞问题：火箭在海平面以下的洞腔内时，游戏原生水物理(Water_Rocket)用"高度<0"
         // 判为水区 → 错误施加浮力/阻力。洞腔是挖空的空气，不该有水物理。
-        // 洞内判据 = 火箭位置到任一笔迹 spine 距离 ≤ hw（胶囊内部），与 P5 IsMouth 同源，
-        // _verify/UnderwaterCave.cs 已验证海下洞各位置判定准确。洞内则跳过原水物理。
+        // 洞内判据 = 火箭位置到任一笔迹 spine 距离 ≤ hw（胶囊内部），与 P5 IsMouth 同源；
+        // 洞内跳过原水物理。
         public static bool WaterRocketPrefix(object __instance)
         {
             try
