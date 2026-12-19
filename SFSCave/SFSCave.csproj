@@ -26,6 +26,7 @@
   <ItemGroup>
     <Compile Include="../CaveGeom/*.cs" />
   </ItemGroup>
+  <!-- 几何内核直接编入，mod 发布为单个 DLL（无外部依赖 / 无 ILRepack）。 -->
   <ItemGroup>
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameDir)\Spaceflight Simulator_Data\Managed\Assembly-CSharp.dll</HintPath>

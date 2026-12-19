@@ -483,9 +483,27 @@ namespace CaveGeom
             if (consumedBy != null) return false;
             if (_isInResultSet) return _isInResultVal;
             var mpsBefore = BeforeState().multiPolys; var mpsAfter = AfterState().multiPolys;
-            // union only: included iff exactly one side has zero polygons
-            bool noBefores = mpsBefore.Count == 0, noAfters = mpsAfter.Count == 0;
-            _isInResultVal = noBefores != noAfters;
+            if (PolygonClipping.DifferenceMode)
+            {
+                // A - B: fill predicate = (inside subject A) AND (outside clipping B).
+                // Edge is on result boundary iff predicate differs across it.
+                bool Fill(List<MultiPolyIn> mps)
+                {
+                    bool inA = false, inB = false;
+                    for (int i = 0; i < mps.Count; i++)
+                    {
+                        if (mps[i].isSubject) inA = true; else inB = true;
+                    }
+                    return inA && !inB;
+                }
+                _isInResultVal = Fill(mpsBefore) != Fill(mpsAfter);
+            }
+            else
+            {
+                // union only: included iff exactly one side has zero polygons
+                bool noBefores = mpsBefore.Count == 0, noAfters = mpsAfter.Count == 0;
+                _isInResultVal = noBefores != noAfters;
+            }
             _isInResultSet = true;
             return _isInResultVal;
         }

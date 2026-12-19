@@ -24,8 +24,10 @@ namespace SFSCave
                 PatchColliderChunk(harmony);   // P1（真正生效的高度场落地）
                 PatchDrag(harmony);            // P3
                 PatchTerrainHeight(harmony);   // P5
+                PatchTerrainSamples(harmony);  // P7: 增高场（视觉/碰撞/读数一处生效）
                 PatchIsInsideTerrain(harmony); // P4 (framework; falls through)
                 PatchWaterRocket(harmony);     // P6: 洞内不算水（海下洞）
+                PatchRocketSpawn(harmony);       // P8: 火箭发射落点走高度场（地形调节）
                 SpawnBrush();
                 Debug.Log("[SFSCave] reboot loaded: union-based wall edges + D1/D2/D3/D4.");
             }
@@ -34,7 +36,7 @@ namespace SFSCave
 
         // P1': TerrainModule.GetTerrainPoints(double,double,int,bool,bool,Planet,out Double2,out double[],out double[])
         // postfix 仅 forCollider==true 时把 height[i] 改成 首墙半径-R，让原生 collider 按绿线造；
-        // 视觉走 forCollider:false 不受影响。这是"绿线=collider"落地的关键挂点（新版规格 §0.0a）。
+        // 视觉走 forCollider:false 不受影响。这是"绿线=collider"落地的关键挂点。
         static void PatchGetTerrainPoints(Harmony h)
         {
             try
@@ -112,6 +114,33 @@ namespace SFSCave
             catch (Exception e) { Debug.LogException(e); }
         }
 
+        // P7: TerrainSampler.GetTerrainSamples(Planet, double[], double, double) -> double[]
+        // 视觉网格/碰撞/读数共用的根源高度源。postfix 叠加增高场。
+        static void PatchTerrainSamples(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.TerrainSampler" + Asm);
+                if (t == null) { Warn("TerrainSampler 未找到，P7 跳过"); return; }
+                MethodInfo m = null;
+                foreach (var mi in t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (mi.Name != "GetTerrainSamples") continue;
+                    var p = mi.GetParameters();
+                    if (p.Length == 4 && p[0].ParameterType == typeof(Planet)
+                        && p[1].ParameterType == typeof(double[])
+                        && p[2].ParameterType == typeof(double) && p[3].ParameterType == typeof(double)
+                        && mi.ReturnType == typeof(double[])) { m = mi; break; }
+                }
+                if (m == null) { Warn("GetTerrainSamples 签名未匹配，P7 跳过"); return; }
+                var pm = M("TerrainSamplesPostfix");
+                if (pm == null) { Warn("TerrainSamplesPostfix 未找到"); return; }
+                h.Patch(m, postfix: pm);
+                Debug.Log("[SFSCave] P7 patch 已注册到 TerrainSampler.GetTerrainSamples（增高场）");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
         static void PatchIsInsideTerrain(Harmony h)
         {
             try
@@ -139,6 +168,29 @@ namespace SFSCave
             catch (Exception e) { Debug.LogException(e); }
         }
 
+        // P8: RocketManager.GetSpawnLocation postfix — 火箭发射落点按高度场修正。
+        // 只 patch 火箭落点（不动 LaunchPadLocation，避免 SpaceCenter.Start 建筑双抬）。
+        static void PatchRocketSpawn(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.RocketManager" + Asm);
+                if (t == null) { Warn("RocketManager 未找到，P8 跳过"); return; }
+                MethodInfo m = null;
+                foreach (var mi in t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (mi.Name == "GetSpawnLocation" && mi.ReturnType == typeof(SFS.World.Location))
+                    { m = mi; break; }
+                }
+                if (m == null) { Warn("GetSpawnLocation 未找到，P8 跳过"); return; }
+                var pm = M("RocketSpawnLocationPostfix");
+                if (pm == null) { Warn("RocketSpawnLocationPostfix 未找到"); return; }
+                h.Patch(m, postfix: pm);
+                Debug.Log("[SFSCave] P8 patch 已注册到 RocketManager.GetSpawnLocation（地形调节）");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
         static void SpawnBrush()
         {
             try
@@ -146,6 +198,8 @@ namespace SFSCave
                 var go = new GameObject("SFSCave.Brush");
                 UnityEngine.Object.DontDestroyOnLoad(go);
                 go.AddComponent<CaveBrush>();
+                // 让航天中心建筑贴合笔画抬高的坡面（无增高时零副作用）
+                go.AddComponent<BuildingTilt>();
             }
             catch (Exception e) { Debug.LogException(e); }
         }
@@ -161,7 +215,7 @@ namespace SFSCave
         public override string ModNameID => "SFSCaveReboot";
         public override string DisplayName => "SFS Cave (Reboot)";
         public override string Author => "starway";
-        public override string ModVersion => "1.6.0";
+        public override string ModVersion => "2.0.0";
         public override string MinimumGameVersionNecessary => "1.6";
         public override string Description =>
             "Dig playable underground caves with union-based wall collision, native terrain and ocean cross-sections, strokes save/undo and a draggable panel.";

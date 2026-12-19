@@ -25,7 +25,7 @@ namespace SFSCave
         static void PrepareSurface(Planet p)
         {
             string key = p.codeName ?? p.Radius.ToString("R");
-            if (nativeHeight != null && surfKey == key) { InstallProvider(); return; }
+            if (nativeHeight != null && surfKey == key) { InstallProvider(p); return; }
             surfKey = key;
             surfR = p.Radius;
             var planet = p; // 捕获进闭包
@@ -37,21 +37,34 @@ namespace SFSCave
                 double a = th % CaveGeom.CaveGeometry.TAU; if (a < 0) a += CaveGeom.CaveGeometry.TAU;
                 long q = (long)Math.Round(a / QUANT);
                 if (cache.TryGetValue(q, out double v)) return v;
+                // 洞几何基准必须取"未抬高"的原生地表：置旁路标志让 P7 跳过抬升。
+                // 用 finally 保证标志一定恢复（否则 P7 永久失效）。
                 double h;
+                bool prev = CaveState.geometrySampling;
+                CaveState.geometrySampling = true;
                 try { h = planet.GetTerrainHeightAtAngle(a, false); }
                 catch { h = 0; }
+                finally { CaveState.geometrySampling = prev; }
                 v = surfR + h;
-                if (cache.Count < 200000) cache[q] = v; // 上限保护
+                if (cache.Count < 200000) cache[q] = v; // 上限保护（只存未抬高的原生值）
                 return v;
             };
-            InstallProvider();
+            InstallProvider(p);
         }
 
-        static void InstallProvider()
+        // 洞几何的地表基准 = 原生地表 + 当前桶场抬升。
+        //   玩家在抬高后的地表上画洞，笔迹点 rad≈Rsurf+lift；基准必须含 lift，
+        //   否则 InsideSurf 把笔迹判为"地表外"裁掉 → 洞壁链空 → 挖不出洞。
+        //   注意：抬高笔反算 lift 走 NativeSurfaceRadius(纯原生，旁路桶场)，不经过这里，避免递归。
+        static void InstallProvider(Planet p)
         {
             var nh = nativeHeight;
-            CaveGeom.CaveGeometry.SurfFn = (th, _ignored) => nh(th);
+            CaveGeom.CaveGeometry.SurfFn = (th, _ignored) => nh(th) + CaveRaiseState.SampleField(p, th);
         }
+
+        // 给 CaveRaiseState.RebuildFromStrokes 用的公开入口，
+        //   确保 SurfFn 指向"未抬高"的原生地表（旁路 P7），用它反算 lift = rad - native。
+        public static void PrepareSurfacePublic(Planet p) { PrepareSurface(p); }
 
         // 公开：某角度的原生精确地表半径（clamp:false，含海洋下压，未被洞/高度场污染）。
         // 供海洋水体等视觉层使用——它们要真实海底，不能用地形高度场 h(首墙半径)。
@@ -68,10 +81,15 @@ namespace SFSCave
             return CaveGeom.CaveGeometry.FirstWallRadius(th, walls, surfR);
         }
 
-        public static bool IsHollowAngle(Planet p, double th, List<Chain> walls, double R, out double fw)
+        // 判据用【精确射线求交】：无洞区 FirstWallRadius == Rsurf，差严格为 0，绝不误判；
+        // 洞区高度 rad 返回 CachedHeight（与描边同源）。
+        // 判据管"是不是洞"（必须精确），高度管"洞多深"（同源即可）。
+        public static bool IsHollowField(Planet p, double th, double R, out double rad)
         {
-            fw = CaveGeometry.FirstWallRadius(th, walls, R);
-            return fw < CaveGeometry.Rsurf(th, R) - 0.5;
+            double fw = CaveGeometry.FirstWallRadius(th, CachedWalls(p), R);
+            if (fw >= CaveGeometry.Rsurf(th, R) - 0.5) { rad = fw; return false; }
+            rad = CachedHeight(p, th, R);
+            return true;
         }
 
         // 主动发现现存的 TerrainColliderManager.chunks（构造器 patch 可能漏掉 mod 加载前已建的块）。
@@ -117,9 +135,11 @@ namespace SFSCave
                     var pos = posF == null ? null : posF.GetValue(chunkObj);
                     if (pos == null || !TryReadDouble2(pos, out double px, out double py)) continue;
                     var pts = native.points;
-                    // points[1] 第一个地表点、points[11] 第 11 个地表点（绝对 = pt + position）
+                    // 反侵入：points 可能已被 RewriteNativeSurface 变长（洞口插入采样点）。
+                    //   地表点=1..Length-2，末位是深埋点。首尾地表角度始终不变，角域推导照旧。
+                    int lastSurf = pts.Length - 2;
                     double a1 = Math.Atan2(pts[1].y + py, pts[1].x + px);
-                    double a11 = Math.Atan2(pts[11].y + py, pts[11].x + px);
+                    double a11 = Math.Atan2(pts[lastSurf].y + py, pts[lastSurf].x + px);
                     double arc1 = Norm(a1), arc11 = Norm(a11);
                     double gap = arc11 - arc1;
                     if (gap < 0) gap += CaveGeometry.TAU; // 跨 0 环绕
@@ -148,8 +168,10 @@ namespace SFSCave
             var known = CaveState.Chunks(p);
             foreach (var e in known) if (e.go == go) return;
             var pts = native.points;
+            // 反侵入：地表点=1..Length-2（末位深埋点），兼容变长 points。
+            int lastSurf = pts.Length - 2;
             double a1 = Math.Atan2(pts[1].y + py, pts[1].x + px);
-            double a11 = Math.Atan2(pts[11].y + py, pts[11].x + px);
+            double a11 = Math.Atan2(pts[lastSurf].y + py, pts[lastSurf].x + px);
             double gap = Norm(a11) - Norm(a1);
             if (gap < 0) gap += CaveGeometry.TAU;
             double size = gap / 10.0 * 11.0;
@@ -157,28 +179,62 @@ namespace SFSCave
             known.Add(new CaveState.ChunkEntry { go = go, native = native, from = Norm(a1), size = size, offX = px, offY = py });
         }
 
+        // 按 Type 缓存 x/y FieldInfo：命中即 O(1) 字典查，查不到也缓存 null 避免重扫。
+        static readonly Dictionary<System.Type, FieldInfo[]> double2Fields = new Dictionary<System.Type, FieldInfo[]>();
         public static bool TryReadDouble2(object o, out double x, out double y)
         {
             x = y = 0;
             if (o == null) return false;
             var t = o.GetType();
-            var fx = t.GetField("x", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            var fy = t.GetField("y", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (fx == null || fy == null) return false;
-            x = Convert.ToDouble(fx.GetValue(o)); y = Convert.ToDouble(fy.GetValue(o));
+            if (!double2Fields.TryGetValue(t, out var fs))
+            {
+                fs = new FieldInfo[] {
+                    t.GetField("x", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic),
+                    t.GetField("y", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                };
+                double2Fields[t] = fs;
+            }
+            if (fs[0] == null || fs[1] == null) return false;
+            x = Convert.ToDouble(fs[0].GetValue(o)); y = Convert.ToDouble(fs[1].GetValue(o));
             return true;
         }
 
         // Cached wall chains per planet (rebuilt by Rebuild() on stroke commit).
         static readonly Dictionary<string, List<Chain>> wallCache = new Dictionary<string, List<Chain>>();
-        static string CacheKey(Planet p) { return p == null ? "_" : (p.codeName ?? p.Radius.ToString("R")); }
+        // CacheKey 在 CachedHeight/CachedWalls 等逐角度热路径被调用：
+        //   codeName 为 null 时按 Planet 实例缓存（ConditionalWeakTable 弱引用，不阻止 GC，场景切换新对象自动新 key）。
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Planet, string> keyCache
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<Planet, string>();
+        static string CacheKey(Planet p)
+        {
+            if (p == null) return "_";
+            if (p.codeName != null) return p.codeName;
+            return keyCache.GetValue(p, _ => p.Radius.ToString("R"));
+        }
 
         sealed class HeightField
         {
-            public double[] th; // 升序角度 [0,2π)
-            public double[] h;  // 对应首墙半径
+            public double[] th;   // 升序角度 [0,2π)
+            public double[] h;    // 对应首墙半径（洞场）
         }
         static readonly Dictionary<string, HeightField> fieldCache = new Dictionary<string, HeightField>();
+
+        // 反侵入：洞壁链顶点角度缓存（Norm 升序）。Rebuild 时随 fieldCache 一起建。
+        //   RewriteNativeSurface 用它在本 chunk 角域内插入洞口边界采样点，
+        //   让原生 collider 折线在洞口精确转折，而不是"地表点→洞壁点"一条斜线切进洞腔。
+        static readonly Dictionary<string, double[]> mouthAngleCache = new Dictionary<string, double[]>();
+        static void BuildMouthAngles(Planet p, List<Chain> walls)
+        {
+            var set = new List<double>();
+            foreach (var ch in walls)
+                foreach (var pt in ch.pts)
+                    set.Add(Norm(Math.Atan2(pt.y, pt.x)));
+            set.Sort();
+            var uniq = new List<double>();
+            foreach (var a in set)
+                if (uniq.Count == 0 || a - uniq[uniq.Count - 1] > 1e-9) uniq.Add(a);
+            mouthAngleCache[CacheKey(p)] = uniq.ToArray();
+        }
 
         public static void CacheWalls(Planet p, List<Chain> walls) { wallCache[CacheKey(p)] = walls; }
 
@@ -232,6 +288,168 @@ namespace SFSCave
             return wallCache.TryGetValue(CacheKey(p), out var w) ? w : new List<Chain>();
         }
 
+        // ---- 增高场（高原/山脊）----
+        // 抬高源是角度桶场。语义：抬高笔点存"抬起后位置"(rad = 原生地表 + lift)；重建时 lift = rad - 原生地表。
+        //   笔刷悬空高度 = 抬升高度；后笔覆盖先笔；1048576 桶 + 相邻线性插值抹平台阶。
+        //   下面三个 API 保留原名做代理，供 P7 / BuildingTilt / CaveElevationMesh / 存档链路调用。
+
+        // 全量重放抬高笔 → 重建桶场（纳入拖动中的 pending 笔，实现实时预览）。
+        public static void BuildElevationCache(Planet p)
+        {
+            PrepareSurface(p); // 让 SurfFn 指向原生地表（旁路 P7），供 RebuildFromStrokes 反算 lift
+            CaveRaiseState.RebuildFromStrokes(p, CaveState.ElevationStrokesLive(p));
+        }
+
+        // 查某角度抬升量(米)：桶场相邻桶线性插值。无抬高返回 0。
+        public static double CachedElevation(Planet p, double th) { return CaveRaiseState.SampleField(p, th); }
+
+        // P7 门控：拖动中的增高笔也要让 P7 生效（抬高实时预览）。挖掘模式 HasElevationLive 为假。
+        public static bool HasElevationField(Planet p) { return CaveState.HasElevationLive(p) && CaveRaiseState.IsActive(p); }
+
+        // ---- 抬高实时预览：拖动中按 125ms 节流重建增高场 + 可见地形网格 ----
+        // 只做增高场缓存重建与视觉网格重建，不动物理 collider（收笔时 Rebuild 会做完整重建）。
+        // CaveBrush 在抬高模式拖动中每帧调用，内部节流；挖掘模式根本不会走到这里。
+        // 原地改顶点：不销毁重建 DynamicTerrain，避免海岸线持续刷新。
+        const float LiveRefreshInterval = 0.125f;
+        static float lastLiveRefresh = -1f;
+        public static void LiveElevationRefresh(Planet p)
+        {
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            if (lastLiveRefresh >= 0f && now - lastLiveRefresh < LiveRefreshInterval) return;
+            lastLiveRefresh = now;
+            BuildElevationCache(p);
+            CaveElevationMesh.Refresh(p);   // 原地改顶点（原为 CaveTerrainRefresh.Refresh 销毁重建）
+        }
+        // ---- 挖掘实时并集预览（L1）：拖动中 125ms 节流重算并集 + 高度场，不碰 collider ----
+        // 与抬高实时预览对称：只更新视觉/采样同源缓存（CachedWalls + fieldCache + mouthAngleCache），
+        // PolygonCollider2D 仍收笔 Rebuild 时刷新（物理不实时）。
+        // 三套缓存必须同时更新：黑带读 CachedWalls，P5/地形高度 hook 读 fieldCache(CachedHeight)，
+        // 反侵入读 mouthAngleCache——只更新其中一个会重新制造视觉/碰撞错位刀片。
+        // 全量 UnionByClipping（无增量）：单笔<=64 插值点，扫描线布尔只与相邻段求交，稳态规模小；
+        // 若实测成瓶颈，再考虑"复用上次未密化并集结果"的简单增量档。
+        static float lastLiveUnion = -1f;
+        public static void LiveUnionRefresh(Planet p)
+        {
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            if (lastLiveUnion >= 0f && now - lastLiveUnion < LiveRefreshInterval) return;
+            lastLiveUnion = now;
+            if (!CaveState.enabled || p == null) return;
+            PrepareSurface(p); // 确保 SurfFn 指向当前行星真实地表（ClipChainToSurface 裁剪基准）
+            var strokes = CaveState.AllActive(p); // 含拖动中的 pending 笔
+            double R = surfR;
+            var walls = CaveGeometry.UnionByClipping(strokes, Config.halfThickness, Config.capN, R, Config.edgeMax);
+            var custom = CaveState.CustomChains(p);
+            if (custom.Count > 0)
+                foreach (var ch in custom)
+                    if (ch != null && ch.pts != null && ch.pts.Count >= 2)
+                        walls.chains.Add(ch);
+            CacheWalls(p, walls.chains);
+            BuildFieldCache(p, walls.chains, R);
+            BuildMouthAngles(p, walls.chains);
+        }
+
+        // 收笔/切模式时重置节流计时，保证下一次拖动立刻刷一帧。
+        public static void ResetLiveRefreshTimer() { lastLiveRefresh = -1f; lastLiveUnion = -1f; }
+
+        // ---- 建筑贴合 API：给 SpaceCenter 用 ----
+        // 某角度抬高后的地表绝对半径（原生地表 + 增高场）。用 Game 的原生高度查询取基准。
+        public static double ElevatedRadius(Planet p, double th)
+        {
+            double nativeH;
+            try { nativeH = p.GetTerrainHeightAtAngle(th, false); } catch { nativeH = 0; }
+            return p.Radius + nativeH + CachedElevation(p, th);
+        }
+        // 抬高后地表在某角度的切向倾角(度)：法线相对径向的偏角。
+        // 径向 r(th)，切向 dr/ds = (dr/dth)/r，倾角 = atan(dr/ds)。正=沿角度增大方向抬升。
+        public static double ElevationTiltDeg(Planet p, double th)
+        {
+            if (!HasElevationField(p)) return 0;
+            double R = p.Radius;
+            double eps = 0.008; // ~0.46°，足够平滑又能反映坡度
+            double r1 = ElevatedRadius(p, th - eps);
+            double r2 = ElevatedRadius(p, th + eps);
+            double r0 = ElevatedRadius(p, th);
+            if (r0 < 1) r0 = R;
+            double dRdTh = (r2 - r1) / (2 * eps);
+            double slope = dRdTh / r0;           // dr/ds
+            return Math.Atan(slope) * 180.0 / Math.PI;
+        }
+
+        // ---- 外部 mod API：解析多边形撞击坑（直调通用布尔内核，非 stroke 近似）----
+        // 调用方（如 SMB 撞击联动）给出撞击点(planet-local 米)、坑半径/深度，
+        // 这里构造解析抛物线碗剖面 → PolygonClipping.Union（通用多边形并集）→ 密化 → 地表裁剪，
+        // 生成成品洞壁链注入 customChains。返回注入的链数。后续由调用方触发 Rebuild+Save。
+        // 一次喂一个精确多边形，不用多笔等宽 stroke 近似——这正是"直调内核"相对 stroke 方案的价值。
+        public static int AddCrater(Planet p, double cx, double cy, double radius, double depth)
+        {
+            if (p == null || radius < 1 || depth < 1) return 0;
+            PrepareSurface(p); // 确保 SurfFn 指向该星球的真实地表（裁剪用）
+            double R = surfR;
+            double rCenter = Math.Sqrt(cx * cx + cy * cy);
+            if (rCenter < 1) return 0;
+            double ux = cx / rCenter, uy = cy / rCenter;   // 径向向外单位向量
+            double tx = -uy, ty = ux;                       // 切向单位向量
+
+            // 解析碗剖面：沿切向 s∈[-radius, radius]，沿径向内陷 d(s)=depth·(1-(s/radius)²)。
+            // 构造闭合多边形：上半支（坑壁，从坑口左→坑底→坑口右）+ 下半支（坑口外侧连线，略高于地表）。
+            const int SEG = 48;
+            var ring = new List<Vec2>();
+            for (int i = 0; i <= SEG; i++)
+            {
+                double s = -radius + 2 * radius * i / SEG;
+                double f = s / radius;
+                double d = depth * (1 - f * f);             // 该切向位置的坑深（向内）
+                ring.Add(new Vec2(cx + tx * s - ux * d, cy + ty * s - uy * d));
+            }
+            // 坑口封口线：沿地表外侧略有隆起（回到起点），形成一个闭合的下凹多边形
+            // 用高于地表的包络点，保证 Union 后裁剪得到的是"开口朝地表"的碗形洞壁
+            double lipLift = depth * 0.05;
+            for (int i = SEG; i >= 0; i--)
+            {
+                double s = -radius + 2 * radius * i / SEG;
+                ring.Add(new Vec2(cx + tx * s + ux * lipLift, cy + ty * s + uy * lipLift));
+            }
+
+            // 直调通用多边形并集内核：MultiPolygon = [ Polygon = [ Ring = [Pt...] ] ]
+            var geom = new List<List<List<Pt>>>();
+            var poly = new List<List<Pt>>();
+            var pring = new List<Pt>();
+            foreach (var v in ring) pring.Add(new Pt(v.x, v.y));
+            poly.Add(pring); geom.Add(poly);
+            var merged = PolygonClipping.Union(geom);
+
+            int added = 0;
+            foreach (var pgon in merged)
+                foreach (var rg in pgon)
+                {
+                    var raw = new List<Vec2>();
+                    for (int i = 0; i < rg.Count; i++) raw.Add(new Vec2(rg[i].x, rg[i].y));
+                    if (raw.Count > 1 && Hypot(raw[0].x - raw[raw.Count - 1].x, raw[0].y - raw[raw.Count - 1].y) < 1e-6)
+                        raw.RemoveAt(raw.Count - 1);
+                    // 密化到 <= edgeMax
+                    var pts = new List<Vec2>();
+                    int n = raw.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var a = raw[i]; var b = raw[(i + 1) % n];
+                        double len = Hypot(b.x - a.x, b.y - a.y);
+                        int steps = Math.Max(1, (int)Math.Ceiling(len / Config.edgeMax));
+                        for (int k = 0; k < steps; k++)
+                            pts.Add(new Vec2(a.x + (b.x - a.x) * k / steps, a.y + (b.y - a.y) * k / steps));
+                    }
+                    pts.Add(new Vec2(pts[0].x, pts[0].y));
+                    foreach (var seg in CaveGeometry.ClipChainToSurface(pts, false, R))
+                        if (seg.pts.Count > 1 && CaveState.AddCustomChains(p, new List<Chain> { seg }) > 0) added++;
+                }
+            return added;
+        }
+
+        static double Hypot(double a, double b) { return Math.Sqrt(a * a + b * b); }
+
+        // Rebuild 诊断日志门控：DBG墙链/洞底诊断/DBG线/CollectColliderGeometry 仅在排查时有用，
+        //   默认关，省下每次 Rebuild 的这部分开销；需要时置 true。
+        public static bool VerboseDiagnostics = false;
+
         // Rebuild physics edges for a planet after strokes changed.
         public static void Rebuild(Planet p)
         {
@@ -239,26 +457,45 @@ namespace SFSCave
             var sw = System.Diagnostics.Stopwatch.StartNew();
             DiscoverChunks(p); // 主动发现现存 collider chunk（P1 构造器 patch 可能漏掉已建块）
             PrepareSurface(p);
+            // 增高场（桶场）：有增高笔画则全量重放重建，否则清空（让 CachedElevation 返回 0）
+            bool hasElevation = CaveState.HasElevation(p);
+            bool hadElevation = CaveRaiseState.IsActive(p);
+            if (hasElevation) BuildElevationCache(p);
+            else CaveRaiseState.Clear(p);
             long tSurf = sw.ElapsedMilliseconds;
             var strokes = CaveState.AllActive(p);
             var R = surfR;
 
             // union + densify + surface-clip (one pass for whole planet; chunks just select by angle)
             var walls = CaveGeometry.UnionByClipping(strokes, Config.halfThickness, Config.capN, R, Config.edgeMax);
+            // 并入外部 mod（如 SMB 撞击坑）直调内核生成的成品洞壁链。
+            // 这些 chains 已经是 planet-local 坐标、已裁剪到地表，直接作为洞壁参与高度场与边壁。
+            var custom = CaveState.CustomChains(p);
+            if (custom.Count > 0)
+            {
+                foreach (var ch in custom)
+                    if (ch != null && ch.pts != null && ch.pts.Count >= 2)
+                        walls.chains.Add(ch);
+            }
             long tUnion = sw.ElapsedMilliseconds;
             CacheWalls(p, walls.chains); // for P5 height hook
-            // dump 洞壁链：首末点的角度(度)/半径
-            int ci = 0;
-            foreach (var ch in walls.chains)
+            if (VerboseDiagnostics)
             {
-                if (++ci > 8 || ch.pts.Count < 2) continue;
-                var f = ch.pts[0]; var l = ch.pts[ch.pts.Count - 1];
-                Debug.Log($"[SFSCave] DBG墙链#{ci} n={ch.pts.Count} 首θ={Math.Atan2(f.y,f.x)*180/Math.PI:F3}° r={Math.Sqrt(f.x*f.x+f.y*f.y):F0} 末θ={Math.Atan2(l.y,l.x)*180/Math.PI:F3}° r={Math.Sqrt(l.x*l.x+l.y*l.y):F0}");
+                // dump 洞壁链：首末点的角度(度)/半径
+                int ci = 0;
+                foreach (var ch in walls.chains)
+                {
+                    if (++ci > 8 || ch.pts.Count < 2) continue;
+                    var f = ch.pts[0]; var l = ch.pts[ch.pts.Count - 1];
+                    Debug.Log($"[SFSCave] DBG墙链#{ci} n={ch.pts.Count} 首θ={Math.Atan2(f.y,f.x)*180/Math.PI:F3}° r={Math.Sqrt(f.x*f.x+f.y*f.y):F0} 末θ={Math.Atan2(l.y,l.x)*180/Math.PI:F3}° r={Math.Sqrt(l.x*l.x+l.y*l.y):F0}");
+                }
             }
             BuildFieldCache(p, walls.chains, R); // 全周高度场算一次，各 chunk 复用
+            BuildMouthAngles(p, walls.chains);   // 反侵入：洞口边界角度缓存，供 collider 精确转折
             long tField = sw.ElapsedMilliseconds;
-            // 诊断：U形洞底在所有笔迹点里，不在收笔端点。打印最深点 + 该角度高度场值。
+            if (VerboseDiagnostics)
             {
+                // 诊断：U形洞底在所有笔迹点里，不在收笔端点。打印最深点 + 该角度高度场值。
                 double minR = double.MaxValue, minTh = 0;
                 foreach (var s in strokes) foreach (var pt in s.points)
                 {
@@ -308,20 +545,34 @@ namespace SFSCave
             // F9 三色：洞壁=青，补偿弧/地表=黄，原生高度场=品红。
             CacheDebugAux(p, walls.chains, full ? surface : bridges);
             ApplyEdgesGlobal(edgeRoot, edgeChains, walls.chains, strokes, R);
-            int totalAux = CountPts(edgeChains);
-            Debug.Log($"[SFSCave] Rebuild {strokes.Count}笔 {walls.chains.Count}链 " +
-                      $"{(full ? "全自建" : "高度场主+自建辅")}: core块={totalCore} 辅助边点={totalAux} " +
-                      $"surf={tSurf} union={tUnion - tSurf} baseline={tBaseline - tUnion} " +
-                      $"bridges={tBridges - tBaseline} apply={sw.ElapsedMilliseconds - tBridges} total={sw.ElapsedMilliseconds}ms");
-            CollectColliderGeometry(p, out _, out var dbgLines, out _, out _);
-            int li = 0;
-            foreach (var line in dbgLines)
+            if (VerboseDiagnostics)
             {
-                if (++li > 24 || line.Count < 2) continue;
-                var sb = new System.Text.StringBuilder();
-                for (int k = 0; k < Math.Min(40, line.Count); k++) sb.Append($"({line[k].x:F0},{line[k].y:F0}) ");
-                Debug.Log($"[SFSCave] DBG线#{li} n={line.Count}: {sb}");
+                int totalAux = CountPts(edgeChains);
+                Debug.Log($"[SFSCave] Rebuild {strokes.Count}笔 {walls.chains.Count}链 " +
+                          $"{(full ? "全自建" : "高度场主+自建辅")}: core块={totalCore} 辅助边点={totalAux} " +
+                          $"surf={tSurf} union={tUnion - tSurf} baseline={tBaseline - tUnion} " +
+                          $"bridges={tBridges - tBaseline} apply={sw.ElapsedMilliseconds - tBridges} total={sw.ElapsedMilliseconds}ms");
+                CollectColliderGeometry(p, out _, out var dbgLines, out _, out _);
+                int li = 0;
+                foreach (var line in dbgLines)
+                {
+                    if (++li > 24 || line.Count < 2) continue;
+                    var sb = new System.Text.StringBuilder();
+                    for (int k = 0; k < Math.Min(40, line.Count); k++) sb.Append($"({line[k].x:F0},{line[k].y:F0}) ");
+                    Debug.Log($"[SFSCave] DBG线#{li} n={line.Count}: {sb}");
+                }
             }
+            // 可见网格在 Chunk 构造时就烘好了高度；上面的碰撞刷新不会改 Mesh。
+            // 有增高或刚撤销了最后一笔增高时才需要同步顶点；纯挖洞继续复用原网格。
+            // 原地改顶点替代销毁重建。桶场已在本方法前半段重建，
+            //   CachedElevation 返回新场；base 在进抬高模式时已捕获，直接重建即可。
+            //   最后一笔增高被撤销时 CachedElevation=0 -> 顶点还原到 base（原生）。
+            //   注意 base 可能尚未捕获（如外部直接改了 elevations 而没走 CaveBrush），
+            //   此时首次 Refresh 会懒捕获——前提是该 mesh 顶点处于"当前桶场已应用"状态；
+            //   常规交互路径（面板/笔刷）保证 SyncBase 先行，不受影响。
+            // 抬高顶点同步：收笔/撤销/清空/重做都经由 Rebuild，在这里统一触发。
+            // 最后一笔增高被撤销（hadElevation 但 !hasElevation）时也要还原到原生。
+            if (hasElevation || hadElevation) CaveElevationMesh.Refresh(p);
         }
 
         static List<Chain> BuildSurfaceBaseline(double R, List<Chain> walls, List<Stroke> strokes)
@@ -885,8 +1136,9 @@ namespace SFSCave
                     var np = ck.native.points;
                     if (np != null && np.Length >= 12)
                     {
+                        // 反侵入：地表点=1..Length-2（末位深埋点），兼容插入洞口点后的变长 points。
                         var line = new List<Vec2>();
-                        for (int i = 1; i <= 11; i++) line.Add(new Vec2(np[i].x + off.x, np[i].y + off.y));
+                        for (int i = 1; i <= np.Length - 2; i++) line.Add(new Vec2(np[i].x + off.x, np[i].y + off.y));
                         core.Add(line);
                     }
                 }
@@ -905,37 +1157,68 @@ namespace SFSCave
         public static bool RewriteNativeSurface(PolygonCollider2D pc, Planet p, double R, double offX, double offY)
         {
             if (pc == null || !HasField(p)) return false;
-            var pts = pc.points;
-            if (pts == null || pts.Length < 13) return false;
-            var walls = CachedWalls(p);
+            var src = pc.points;
+            if (src == null || src.Length < 13) return false;
 
-            for (int i = 1; i <= 11; i++)
+            // 反侵入：原生 collider 是"地表折线 + 首尾深埋点"围成的实体岩石多边形。
+            //   若洞口边界落在两个固定地表采样点之间，一条"地表点→洞壁点"的斜线会横切
+            //   洞腔、侵入本该是空气的内部（火箭在洞里撞到隐形墙）。
+            //   修法：在洞壁链顶点角度 ±EPS 处插入采样点，让折线在洞口精确转折——
+            //   沿地表走到洞口 → 垂直下到洞壁 → 沿洞壁走 → 洞口再回到地表。
+            //   无洞 chunk 无洞口角度可插 → 仍是原 13 点，零额外成本。
+            int lastSurf = src.Length - 2;                 // 末位是深埋点；地表点=1..lastSurf
+            double a1 = Math.Atan2(src[1].y + offY, src[1].x + offX);
+            double span = Norm(Math.Atan2(src[lastSurf].y + offY, src[lastSurf].x + offX) - a1);
+            if (span <= 1e-9) return false;
+
+            // 候选角（相对 a1 的 [0,2π)）：原地表点 + 落在本角域内的洞壁顶点 ±EPS
+            var cand = new List<double>();
+            for (int i = 1; i <= lastSurf; i++)
+                cand.Add(Norm(Math.Atan2(src[i].y + offY, src[i].x + offX) - a1));
+            const double EPS = 1e-4; // 与 BuildFieldCache 同源；field.h 在这些角上是精确采样
+            if (mouthAngleCache.TryGetValue(CacheKey(p), out var ma) && ma.Length > 0)
             {
-                double px = pts[i].x + offX, py = pts[i].y + offY; // 绝对(行星本地)
-                double th = Math.Atan2(py, px);
-                double targetRad;
-                if (IsHollowAngle(p, th, walls, R, out double fw)) targetRad = fw; // 洞区：首墙半径
+                foreach (var av in ma)
+                {
+                    double rel = Norm(av - a1);
+                    if (rel > 1e-9 && rel < span - 1e-9)
+                        foreach (double d in new double[] { -EPS, 0, EPS })
+                        {
+                            double r = rel + d;
+                            if (r > 1e-9 && r < span - 1e-9) cand.Add(r);
+                        }
+                }
+            }
+            cand.Sort();
+            var uniq = new List<double>();
+            foreach (var r in cand)
+                if (uniq.Count == 0 || r - uniq[uniq.Count - 1] > 1e-8) uniq.Add(r);
+
+            var outPts = new List<Vector2>(uniq.Count + 2);
+            var rads = new double[uniq.Count];
+            for (int i = 0; i < uniq.Count; i++)
+            {
+                double th = a1 + uniq[i];
+                double rad;
+                // 统一采样（反刀片）：洞区取 CachedHeight（描边高度场同源），无洞取原生真实地表。
+                if (IsHollowField(p, th, R, out double hf)) rad = hf;
                 else
                 {
                     double h;
                     try { h = p.GetTerrainHeightAtAngle(th, false); } catch { h = 0; }
-                    targetRad = R + h; // 无洞：原生真实地表（恢复被撤销/清空的洞）
+                    rad = R + h;
                 }
-                pts[i] = new Vector2((float)(targetRad * Math.Cos(th) - offX), (float)(targetRad * Math.Sin(th) - offY));
+                rads[i] = rad;
+                outPts.Add(new Vector2((float)(rad * Math.Cos(th) - offX), (float)(rad * Math.Sin(th) - offY)));
             }
-            // 深埋点 points[0]/[12]：按对应端点(1/11)的最终半径下移 1000m。
-            // 端点无洞时其半径就是原始地形，深埋点重算后与原值一致（无害）；端点被压则随之下移。
-            for (int k = 0; k < 2; k++)
-            {
-                int idx = k == 0 ? 0 : 12;
-                int srcIdx = k == 0 ? 1 : 11;
-                double px = pts[srcIdx].x + offX, py = pts[srcIdx].y + offY;
-                double th = Math.Atan2(py, px);
-                double baseRad = Math.Sqrt(px * px + py * py); // 端点最终半径（原始或被压后）
-                double rad = Math.Max(1.0, baseRad - 1000.0);
-                pts[idx] = new Vector2((float)(rad * Math.Cos(th) - offX), (float)(rad * Math.Sin(th) - offY));
-            }
-            pc.points = pts;
+            if (outPts.Count < 2) return false;
+            // 首尾深埋点：按首尾地表点最终半径下移 1000m，与端点同角度。
+            double th0 = a1 + uniq[0], thN = a1 + uniq[uniq.Count - 1];
+            double d0 = Math.Max(1.0, rads[0] - 1000.0);
+            double dN = Math.Max(1.0, rads[rads.Length - 1] - 1000.0);
+            outPts.Insert(0, new Vector2((float)(d0 * Math.Cos(th0) - offX), (float)(d0 * Math.Sin(th0) - offY)));
+            outPts.Add(new Vector2((float)(dN * Math.Cos(thN) - offX), (float)(dN * Math.Sin(thN) - offY)));
+            pc.points = outPts.ToArray();
             return true;
         }
 

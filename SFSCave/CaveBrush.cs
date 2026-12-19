@@ -33,7 +33,6 @@ namespace SFSCave
         Planet planet;
         double strokeHalfThickness;
         Vector2 lastScreen;
-
         GameObject vizRoot;
         int vizVersion = -1;
         Planet oceanPlanet; // 上次重建水体的行星（换星球时重建）
@@ -48,23 +47,71 @@ namespace SFSCave
 
         void Update()
         {
-            try { Tick(); }
+            try
+            {
+                Tick();
+            }
             catch (Exception e) { Debug.LogWarning("[SFSCave] CaveBrush.Tick: " + e.Message); }
         }
 
         // ---- 面板请求处理（由 CavePanel 按钮调用）----
-        // 面板按钮：挖掘模式开关（原 F8）
-        public static void RequestToggleBrush()
+        // 笔刷三态互斥：0=关，1=挖掘，2=抬高。active 是"是否激活"，
+        // elevationMode 只在激活时区分挖/抬；二者由 SetMode 统一维护，绝不各自独立翻转。
+        const int MODE_OFF = 0, MODE_DIG = 1, MODE_RAISE = 2;
+
+        public static int CurrentMode
+        {
+            get
+            {
+                var b = instance;
+                if (b == null || !b.active) return MODE_OFF;
+                return CaveState.elevationMode ? MODE_RAISE : MODE_DIG;
+            }
+        }
+
+        static void SetMode(int mode)
         {
             var brush = instance;
             if (brush == null) return;
-            brush.active = !brush.active;
-            CavePanel.brushActive = brush.active;
-            SuppressPan = brush.active;
-            CaveState.suppressPan = SuppressPan;
-            if (!brush.active) brush.AbortStroke();
-            CavePanel.Toast(brush.active ? "挖掘模式：开" : "挖掘模式：关");
-            Debug.Log("[SFSCave] 挖掘模式: " + (brush.active ? "开（左键开挖）" : "关"));
+            bool on = mode != MODE_OFF;
+            // 切换模式时丢弃未收笔的笔画，避免不同模式混在一笔里
+            bool wasElev = CaveState.elevationMode;
+            bool hadPending = brush.planet != null && CaveState.PendingCount(brush.planet) > 0;
+            if (brush.planet != null) brush.AbortStroke();
+            // 丢弃的 pending 可能已被实时预览烘进缓存：抬高→增高场，挖掘(L1)→CachedWalls。
+            // 切走时重建恢复，重置节流计时 + 强制笔迹层下一帧重建（抬高要抹掉黑带，挖掘要抹掉残留洞）。
+            if (brush.planet != null && (wasElev || hadPending))
+            {
+                CaveBuilder.Rebuild(brush.planet);
+                CaveBuilder.ResetLiveRefreshTimer();
+            }
+            brush.vizVersion = -1;
+            brush.active = on;
+            CaveState.elevationMode = (mode == MODE_RAISE);
+            // 进入抬高模式时同步原地改顶点的 base 基准。
+            //   有历史增高笔 -> 先销毁重建一次对齐顶点/桶场，再捕获原生 base；
+            //   无增高 -> 直接捕获当前（原生）顶点为 base。此后拖动/收笔全走原地改顶点。
+            if (on && mode == MODE_RAISE && brush.planet != null)
+                CaveElevationMesh.SyncBase(brush.planet);
+            CavePanel.brushActive = on;
+            SuppressPan = on;
+            CaveState.suppressPan = on;
+            string label = mode == MODE_RAISE ? "地形调节" : (mode == MODE_DIG ? "挖掘" : "笔刷");
+            string msg = on ? (label + "：开") : "笔刷：关";
+            CavePanel.Toast(msg);
+            Debug.Log("[SFSCave] " + msg + (on ? "（互斥模式，另一模式已自动关闭）" : ""));
+        }
+
+        // 面板按钮：挖掘。已处于挖掘→关闭；否则切到挖掘（自动关掉抬高）
+        public static void RequestToggleBrush()
+        {
+            SetMode(CurrentMode == MODE_DIG ? MODE_OFF : MODE_DIG);
+        }
+
+        // 面板按钮：抬高。已处于抬高→关闭；否则切到抬高（自动关掉挖掘）
+        public static void RequestToggleElevation()
+        {
+            SetMode(CurrentMode == MODE_RAISE ? MODE_OFF : MODE_RAISE);
         }
 
         // 面板按钮：碰撞诊断开关（原 F9）
@@ -98,7 +145,7 @@ namespace SFSCave
             var p = brush.planet;
             var last = CaveState.PeekLast(p);
             if (last == null) return;
-            // ★ 拒绝判据（最简几何）：火箭在待撤销笔的洞腔胶囊内 → 撤销会填埋火箭 → 拒绝。
+            // 拒绝判据（最简几何）：火箭在待撤销笔的洞腔胶囊内 → 撤销会填埋火箭 → 拒绝。
             var loc = WorldView.main != null ? WorldView.main.ViewLocation : null;
             if (loc != null && loc.planet == p)
             {
@@ -158,11 +205,10 @@ namespace SFSCave
                 CaveBuilder.Rebuild(planet);
             }
             CavePanel.currentPlanet = planet;
-
             // 彩色轨迹：容器跟随行星中心，笔画变化时重建（纯视觉层）
             if (vizRoot == null) { vizRoot = new GameObject("CaveStrokeViz.Root"); UnityEngine.Object.DontDestroyOnLoad(vizRoot); }
             CaveStrokeViz.Follow(vizRoot, planet);
-            // ★ 全周常驻描边容器每帧跟随行星中心：洞壁碰撞不依赖 chunk 加载。
+            // 全周常驻描边容器每帧跟随行星中心：洞壁碰撞不依赖 chunk 加载。
             CaveBuilder.FollowEdgeRoot(planet);
             // 海洋水体：每帧跟随中心 + 地下模式显隐；换星球时清缓存（Tick 内部按玩家窗口重建）。
             if (planet != oceanPlanet) { oceanPlanet = planet; CaveOcean.Clear(); }
@@ -180,8 +226,8 @@ namespace SFSCave
 
             Vector3 mouse = Input.mousePosition;
             bool hit = ScreenToPlanetLocal(cam, mouse, planet, out Vector2 local, out Vector2 center, out float rayDist);
-            if (hit) PlaceRing(cam, mouse, center, local);
-            else brushRect.position = mouse;
+            if (hit) { PlaceRing(cam, mouse, center, local); }
+            else { brushRect.position = mouse; }
 
             bool down = Input.GetMouseButton(0);
             if (down)
@@ -193,6 +239,12 @@ namespace SFSCave
                     if (CaveState.PendingCount(planet) == 0)
                         strokeHalfThickness = ComputeHalfThickness(cam, rayDist);
                     AddPoint(local, mouse);
+                    // 实时预览：拖动中每帧尝试刷新，内部按 125ms 节流。
+                    //   抬高 → 增高场 + 可见网格；挖掘 → 并集 + 高度场（L1，不碰 collider）。
+                    if (CaveState.elevationMode && CaveState.HasPendingElevation(planet))
+                        CaveBuilder.LiveElevationRefresh(planet);
+                    else if (!CaveState.elevationMode && CaveState.PendingCount(planet) > 0)
+                        CaveBuilder.LiveUnionRefresh(planet);
                 }
             }
             else
@@ -212,7 +264,11 @@ namespace SFSCave
             int v = CaveState.Version(planet);
             if (v != vizVersion)
             {
-                CaveStrokeViz.Rebuild(vizRoot, planet, CaveState.AllActive(planet));
+                // 黑带用【逐笔笔迹绘制】：笔迹中心线扩 hw = 洞的真实宽度，位置严格对应；
+                //   纯黑 alpha=1 叠加不加深 → 2笔完全重叠视觉上仍只算一笔（幂等）。
+                //   拖动中 AllActive 含 pending → 实时跟手；抬高模式只画已提交挖掘笔。
+                var vizStrokes = CaveState.elevationMode ? CaveState.Strokes(planet) : CaveState.AllActive(planet);
+                CaveStrokeViz.Rebuild(vizRoot, planet, vizStrokes);
                 vizVersion = v;
             }
             // debug 线跟随动态 chunk：玩家移动时游戏增删 collider chunk，新 chunk 有物理却没线。
@@ -263,6 +319,10 @@ namespace SFSCave
             catch { return false; }
         }
 
+        // 抬高模式笔点不做地表钳制：笔刷悬空高度 = 抬升高度，
+        //   笔点直接存抬起后的世界位置(rad = 原生地表 + lift)，重建时 lift = rad - 原生地表。
+        //   地表以下的点 lift<=0，RebuildFromStrokes 会跳过，无需在此拦截。
+
         void PlaceRing(Camera cam, Vector3 mouse, Vector2 center, Vector2 local)
         {
             Vector3 world = new Vector3(center.x + local.x, center.y + local.y, 0f);
@@ -288,6 +348,9 @@ namespace SFSCave
 
         void AddPoint(Vector2 local, Vector3 screen)
         {
+            // 桶场语义：抬高笔点 = 抬起后世界位置，不做任何地表钳制。
+            //   笔刷悬空多高就抬多高；地表以下的点重建时自动忽略(lift<=0)。
+
             int before = CaveState.PendingCount(planet);
             if (before > 0)
             {
@@ -336,10 +399,10 @@ namespace SFSCave
             if (TryGetPlanetCenter(planet, out var cc)) centerInfo = $"中心=({cc.x:F0},{cc.y:F0}) mag={Math.Sqrt(cc.x * cc.x + cc.y * cc.y):F0}";
             Debug.Log($"[SFSCave] 收笔: {pts}点 hw={strokeHalfThickness:F1}m {depthInfo} {centerInfo} 累计笔={CaveState.Strokes(planet).Count}");
             CaveState.CommitStroke(planet);
-            CaveSave.Save(planet);       // ★ 收笔自动存档（按 codeName 分桶写盘）
+            CaveSave.Save(planet);       // 收笔自动存档（按 codeName 分桶写盘）
+            CaveBuilder.ResetLiveRefreshTimer(); // 收笔已完整重建，清掉实时节流计时
             CaveBuilder.Rebuild(planet); // pointerup 一次性重建（并集已缓存到 CachedWalls）
-            // 收笔后仍走逐笔扩带预览；碰撞层由并集(UnionByClipping)生成。
-            vizVersion = -1; // 让 RebuildVizIfNeeded 下一帧用逐笔 Rebuild 重建
+            vizVersion = -1; // 让 RebuildVizIfNeeded 下一帧重建黑带
             if (CaveDebug.Enabled && vizRoot != null)
             {
                 CaveBuilder.CollectColliderGeometry(planet, out var core2, out var aux2, out var bridges2, out var expand2);

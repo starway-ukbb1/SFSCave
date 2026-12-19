@@ -11,6 +11,23 @@ namespace CaveGeom
         public static Pt RoundPoint(double x, double y) { return rounder.Round(x, y); }
         public static void ResetRounder() { rounder.Reset(); }
 
+        // 差集模式标志：IsInResult() 据此切换 fill 规则（union: 任一侧有面；difference: 在A内且不在B内）。
+        // 单线程（游戏主线程 / 离线测试），与 Rounder 同样用静态标志；每次运算前后成对设置/还原。
+        public static bool DifferenceMode;
+
+        // A - B（多边形差集）。subject=A，clipping=B，均为 MultiPolygon。
+        // 返回 A 扣掉 B 后的 MultiPolygon（环闭合，环方向语义同 Union 输出）。
+        public static List<List<List<Vec2>>> Difference(List<List<List<Pt>>> subject, List<List<List<Pt>>> clipping)
+        {
+            bool prev = DifferenceMode;
+            DifferenceMode = true;
+            try
+            {
+                return new Operation().RunDifference(subject, clipping);
+            }
+            finally { DifferenceMode = prev; }
+        }
+
         // Input geometry: MultiPolygon = List<Polygon>, Polygon = List<Ring>, Ring = List<Pt>.
         // Each stroke envelope is one polygon containing one ring.
         // Returns MultiPolygon: List<List<List<Vec2>>> (polys -> rings -> points, ring closed with repeated first).
@@ -406,9 +423,25 @@ namespace CaveGeom
         {
             PolygonClipping.ResetRounder();
             var mp = new MultiPolyIn(geom, true);
+            return RunCore(new List<MultiPolyIn> { mp });
+        }
+
+        // 差集：A(subject) - B(clipping)。两个 MultiPoly 分开构造，isSubject 区分归属，
+        // IsInResult() 在 DifferenceMode 下据此判定 "在A内且不在B内"。
+        public List<List<List<Vec2>>> RunDifference(List<List<List<Pt>>> subject, List<List<List<Pt>>> clipping)
+        {
+            PolygonClipping.ResetRounder();
+            var mps = new List<MultiPolyIn>();
+            if (subject != null && subject.Count > 0) mps.Add(new MultiPolyIn(subject, true));
+            if (clipping != null && clipping.Count > 0) mps.Add(new MultiPolyIn(clipping, false));
+            return RunCore(mps);
+        }
+
+        List<List<List<Vec2>>> RunCore(List<MultiPolyIn> polys)
+        {
             var queue = new SplayTree<SweepEvent, SweepEvent>(SweepEvent.Compare);
-            var evs = mp.GetSweepEvents();
-            foreach (var e in evs) queue.Insert(e, e);
+            foreach (var mp in polys)
+                foreach (var e in mp.GetSweepEvents()) queue.Insert(e, e);
             var sweepLine = new SweepLine(queue);
             int prevSize = queue.size;
             // JS: node = queue.pop(); while (node) { process; insert new; node = queue.pop(); }

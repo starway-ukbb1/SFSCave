@@ -37,86 +37,8 @@ namespace SFSCave
 
         static Vector3 To3(Vec2 p) { return new Vector3((float)p.x, (float)p.y, Z); }
 
-        public static void RebuildFromUnion(GameObject container, Planet planet)
-        {
-            if (container == null || planet == null) return;
-            var m = Material; if (m == null) return;
-            var walls = CaveBuilder.CachedWalls(planet);
-            var vs = new List<Vector3>();
-            var ts = new List<int>();
-            double R = planet.Radius;
-            foreach (var ch in walls)
-            {
-                if (ch.pts == null || ch.pts.Count < 3) continue;
-                // 开链首尾都在地表、直接相连闭合；闭链原样。并集链无自交（PolygonClipping 保证）。
-                var poly = new List<Vec2>(ch.pts);
-                int baseIdx = vs.Count;
-                foreach (var pt in poly) vs.Add(To3(ClampBelow(pt, R)));
-                var local = new List<int>();
-                EarClip(poly, local);
-                foreach (var t in local) ts.Add(baseIdx + t);
-            }
-            Debug.Log($"[SFSCave][VIZ] union chains={walls.Count} verts={vs.Count} tris={ts.Count / 3}");
-
-            if (ts.Count == 0)
-            {
-                Debug.LogWarning("[SFSCave][VIZ] union fill empty -> fallback to per-stroke");
-                Rebuild(container, planet, CaveState.AllActive(planet));
-                return;
-            }
-            ApplyMesh(container, vs, ts, m);
-        }
-
-        // 简单多边形耳切三角化（并集链无自交）。输入 Vec2，输出顶点索引三元组。
-        static void EarClip(List<Vec2> poly, List<int> outTs)
-        {
-            int n = poly.Count;
-            if (n < 3) return;
-            double area = 0;
-            for (int i = 0; i < n; i++)
-            {
-                var a = poly[i]; var b = poly[(i + 1) % n];
-                area += a.x * b.y - b.x * a.y;
-            }
-            var idx = new List<int>(n);
-            for (int i = 0; i < n; i++) idx.Add(area >= 0 ? i : n - 1 - i); // 统一 CCW
-            int guard = 0;
-            while (idx.Count > 3 && guard++ < n * n)
-            {
-                bool clipped = false;
-                for (int i = 0; i < idx.Count; i++)
-                {
-                    int ip = idx[(i - 1 + idx.Count) % idx.Count], ic = idx[i], inx = idx[(i + 1) % idx.Count];
-                    var a = poly[ip]; var b = poly[ic]; var c = poly[inx];
-                    double cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                    if (cross <= 1e-9) continue;                    // 非凸（凹）不能当耳
-                    bool contains = false;
-                    for (int j = 0; j < idx.Count; j++)
-                    {
-                        int ij = idx[j];
-                        if (ij == ip || ij == ic || ij == inx) continue;
-                        if (PtInTri(poly[ij], a, b, c)) { contains = true; break; }
-                    }
-                    if (contains) continue;                          // 耳内有其他顶点
-                    outTs.Add(ip); outTs.Add(ic); outTs.Add(inx);
-                    idx.RemoveAt(i);
-                    clipped = true;
-                    break;
-                }
-                if (!clipped) break; // 退化：保留剩余（fan 兜底）
-            }
-            if (idx.Count == 3) { outTs.Add(idx[0]); outTs.Add(idx[1]); outTs.Add(idx[2]); }
-            else if (idx.Count > 3) // fan 兜底
-                for (int i = 1; i + 1 < idx.Count; i++) { outTs.Add(idx[0]); outTs.Add(idx[i]); outTs.Add(idx[i + 1]); }
-        }
-
-        static bool PtInTri(Vec2 q, Vec2 a, Vec2 b, Vec2 c)
-        {
-            double d1 = (q.x - b.x) * (a.y - b.y) - (a.x - b.x) * (q.y - b.y);
-            double d2 = (q.x - c.x) * (b.y - c.y) - (b.x - c.x) * (q.y - c.y);
-            double d3 = (q.x - a.x) * (c.y - a.y) - (c.x - a.x) * (q.y - a.y);
-            return (d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0);
-        }
+        // 黑带用【逐笔笔迹绘制】：笔迹中心线扩 hw = 洞真实宽度，位置严格对应，
+        //   纯黑 alpha=1 叠加不加深 → 2笔完全重叠视觉上仍只算一笔（幂等）。
 
         // 重建所有笔画的彩色带。strokes = 已提交 + pending。
         public static void Rebuild(GameObject container, Planet planet, List<Stroke> strokes)
@@ -133,8 +55,11 @@ namespace SFSCave
                 var pts = st.points;
                 if (pts.Count < 2) continue;
                 float hw = (float)(st.HalfThickness > 0 ? st.HalfThickness : Config.halfThickness);
-                // 只画地表以下的部分：裁剪点链成若干地下段
-                foreach (var seg in ClipUnderground(pts, hw, R))
+                // 笔迹完整保留，只做地表裁剪（地下段）：水带排序已降到地形之下(-1)，
+                //   陆地区域不再被水覆盖，黑痕是洞的唯一视觉指示，完整保留。
+                //   只有超出地表(露出地面)的部分才裁掉。
+                foreach (var ugSeg in ClipUnderground(pts, hw, R))
+                foreach (var seg in new List<List<Vec2>> { ugSeg })
                 {
                     if (seg.Count < 2) continue;
                     int start = vs.Count;
@@ -207,11 +132,11 @@ namespace SFSCave
                 else if (!ia && ib) { var c = BandCross(a, b, hw, R); cur = new List<Vec2> { c, b }; }
                 else { if (cur.Count > 1) segs.Add(cur); cur = new List<Vec2>(); }
             }
-            if (cur.Count > 1) segs.Add(cur);
-            return segs;
-        }
+        if (cur.Count > 1) segs.Add(cur);
+        return segs;
+    }
 
-        // 把顶点钳制到地表以下（半径 ≤ Rsurf）：端帽/带宽越过地表的部分压回地表线，
+    // 把顶点钳制到地表以下（半径 ≤ Rsurf）：端帽/带宽越过地表的部分压回地表线，
         // 避免井口处冒出半圆。径向投影到地表半径，保持角度不变。
         static Vec2 ClampBelow(Vec2 p, double R)
         {

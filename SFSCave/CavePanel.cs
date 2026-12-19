@@ -8,7 +8,7 @@ namespace SFSCave
     public static class CavePanel
     {
         // 紧贴内容裁掉留白：3列按钮(128*3 + 8*2) + 左右各12 = 424；标题22 + 两排30 + 间隙/边距 = 104
-        static Rect win = new Rect(12f, 120f, 424f, 104f);
+        static Rect win = new Rect(12f, 120f, 424f, 136f);
         static bool visible = true;
         static string toast = "";
         static float toastUntil;
@@ -110,8 +110,13 @@ namespace SFSCave
             DrawBtn(new Rect(x0 + step,     win.y + 26, bw, 30), "重做", texRedo, redo > 0, () => CaveBrush.RequestRedo());
             DrawBtn(new Rect(x0 + step * 2, win.y + 26, bw, 30), "清空", texClear, strokes > 0, () => CaveBrush.RequestClear());
 
-            DrawBtn(new Rect(x0,        win.y + 62, bw, 30), brushActive ? "挖掘 · 开" : "挖掘 · 关", null, true, () => CaveBrush.RequestToggleBrush());
+            // 挖掘 / 抬高 互斥：同一时刻最多一个"开"（由 CaveBrush.CurrentMode 统一判定）
+            int mode = CaveBrush.CurrentMode; // 0=关 1=挖掘 2=抬高
+            DrawBtn(new Rect(x0,        win.y + 62, bw, 30), mode == 1 ? "[挖] 开" : "挖掘", null, true, () => CaveBrush.RequestToggleBrush());
             DrawBtn(new Rect(x0 + step, win.y + 62, bw, 30), debugActive ? "碰撞线 · 开" : "碰撞线 · 关", null, true, () => CaveBrush.RequestToggleDebug());
+
+            // 第三行：地形调节（原“抬高”，职责=改高度场到笔刷位置；与挖掘互斥）
+            DrawBtn(new Rect(x0, win.y + 98, bw, 30), mode == 2 ? "[调] 开" : "地形调节", null, true, () => CaveBrush.RequestToggleElevation());
 
             var c = GUI.color;
             c = Time.unscaledTime < toastUntil ? C_WARN : C_INK;
