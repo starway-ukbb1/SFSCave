@@ -1,0 +1,9 @@
+# 编译产物
+bin/
+obj/
+
+# 本分支只保留 VoxelCave 历史源码；其余目录属于其他分支，不纳入
+CaveGeom/
+SFSCave/
+dist/
+*.bak_*/
