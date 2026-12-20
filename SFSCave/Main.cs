@@ -28,6 +28,7 @@ namespace SFSCave
                 PatchIsInsideTerrain(harmony); // P4 (framework; falls through)
                 PatchWaterRocket(harmony);     // P6: 洞内不算水（海下洞）
                 PatchRocketSpawn(harmony);       // P8: 火箭发射落点走高度场（地形调节）
+                PatchViewChunk(harmony);         // P9: 视觉Chunk UV高度选择性重算 → 海岸线只随"海里面抬高"刷新
                 SpawnBrush();
                 Debug.Log("[SFSCave] reboot loaded: union-based wall edges + D1/D2/D3/D4.");
             }
@@ -78,6 +79,33 @@ namespace SFSCave
                 if (pm == null) { Warn("ColliderPostfix method not found."); return; }
                 h.Patch(ctor, postfix: pm);
                 Debug.Log("[SFSCave] P1 patch 已注册到 " + ctor.DeclaringType.FullName + ".ctor");
+            }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        // P9: 视觉 Chunk (SFS.World.Terrain.Chunk) ctor postfix —— 海岸线选择性重算。
+        //   地形调节(P7)把 lift 叠加写进 UV 高度编码(uv4.x / uv5.y / uv6.y)。
+        //   这里构造后按语义修正 UV：海里面抬高(h<0&&lift>0)用 h+lift 重算海岸线，
+        //   其余(调盆地/陆地)锁原生 h(不冒假海岸线)。顶点半径保持含 lift 不动。
+        static void PatchViewChunk(Harmony h)
+        {
+            try
+            {
+                var t = Type.GetType("SFS.World.Terrain.Chunk" + Asm);
+                if (t == null) { Warn("View Chunk not found; coast-lock skipped."); return; }
+                ConstructorInfo ctor = null;
+                foreach (var c in t.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    var ps = c.GetParameters();
+                    // (Transform,double,double,int,Planet,(Material,Material),bool,Transform,bool)
+                    if (ps.Length == 9 && ps[3].ParameterType == typeof(int) && ps[4].ParameterType == typeof(Planet))
+                    { ctor = c; break; }
+                }
+                if (ctor == null) { Warn("View Chunk ctor signature not found; coast-lock skipped."); return; }
+                var pm = M("ViewChunkPostfix");
+                if (pm == null) { Warn("ViewChunkPostfix not found."); return; }
+                h.Patch(ctor, postfix: pm);
+                Debug.Log("[SFSCave] P9 patch 已注册到 " + ctor.DeclaringType.FullName + ".ctor (coast lock)");
             }
             catch (Exception e) { Debug.LogException(e); }
         }
@@ -215,7 +243,7 @@ namespace SFSCave
         public override string ModNameID => "SFSCaveReboot";
         public override string DisplayName => "SFS Cave (Reboot)";
         public override string Author => "starway";
-        public override string ModVersion => "2.0.0";
+        public override string ModVersion => "2.0.1";
         public override string MinimumGameVersionNecessary => "1.6";
         public override string Description =>
             "Dig playable underground caves with union-based wall collision, native terrain and ocean cross-sections, strokes save/undo and a draggable panel.";

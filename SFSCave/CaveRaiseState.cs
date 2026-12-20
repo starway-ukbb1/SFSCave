@@ -7,12 +7,13 @@ using CaveGeom;
 namespace SFSCave
 {
     // 角度桶场：抬高 = 每角度一个抬升高度，1048576 桶（R=315km 时约 1.9m/桶），相邻桶线性插值抹平台阶。
-    //   语义：笔刷悬空高度 = 抬升高度（可负 = 下降）；落点角度就是抬升中心；
-    //   覆盖式：桶场一直写为笔刷当前值，后笔覆盖先笔（含 0 覆盖 = 抹平回原生）。
-    //     反复涂同一位置稳定；下降笔能压过之前的抬高笔。
+    //   语义：笔刷悬空高度 = 抬升高度（可负 = 下降）；落点角度就是抬升中心。
+    //   横截面：每个笔点在 [ang-hwAngle, ang+hwAngle] 内全域写同一 lift（平顶）。
+    //   幂等合并（并集语义）：抬高写正分量取 max、下降写负分量取 min，最终 lift=正+负。
+    //     → 后笔边缘(≈0)不抹掉先笔中心；反复涂稳定；顺序无关；下降笔能压过/抹平之前抬高。
     //
     //   桶场是 elevation stroke 的【物化视图】：stroke 点存"抬起后位置"（rad = 原生地表 + 抬升），
-    //   加载 / 撤销 / 重做 / 收笔时从 stroke 全量重放重建桶场（后笔覆盖先笔，按 stroke 顺序）。
+    //   加载 / 撤销 / 重做 / 收笔时从 stroke 全量重放重建桶场（幂等，与顺序无关）。
     //   存档是 elev_<name>.txt stroke 格式，字节不变、旧存档兼容。
     //
     //   按 planet.codeName 分桶：多星球互不干扰。
@@ -25,7 +26,8 @@ namespace SFSCave
 
         sealed class Field
         {
-            public readonly double[] buckets = new double[BUCKETS];
+            public readonly double[] pos = new double[BUCKETS]; // 抬高分量 ≥0（max 合并）
+            public readonly double[] neg = new double[BUCKETS]; // 下降分量 ≤0（min 合并）
             public bool active;
             public int version;
             public double max;
@@ -54,7 +56,7 @@ namespace SFSCave
             return b;
         }
 
-        // 相邻桶线性插值查询，抹平桶边界突变。
+        // 相邻桶线性插值查询，抹平桶边界突变。最终 lift = 抬高分量 + 下降分量。
         public static double SampleField(Planet p, double ang)
         {
             var f = Get(p);
@@ -65,52 +67,66 @@ namespace SFSCave
             double frac = pos - i0;
             int b0 = i0 % BUCKETS;
             int b1 = (i0 + 1) % BUCKETS;
-            return f.buckets[b0] * (1.0 - frac) + f.buckets[b1] * frac;
+            double pv = f.pos[b0] * (1.0 - frac) + f.pos[b1] * frac;
+            double nv = f.neg[b0] * (1.0 - frac) + f.neg[b1] * frac;
+            return pv + nv;
         }
 
         public static bool IsActive(Planet p) { return Get(p).active; }
         public static int Version(Planet p) { return Get(p).version; }
         public static double MaxField(Planet p) { return Get(p).max; }
 
-        // 覆盖式语义：桶场一直写为笔刷当前值（笔刷放哪地表就到哪）。
-        //   连续扫掠保证轨迹连续，无需高斯横向扩散；覆盖式与高斯不兼容
-        //   （后笔的高斯边缘≈0 会把先笔中心值抹掉）。
-        static void SetBucket(Field f, int b, double v)
+        // 幂等合并：抬高取 max、下降取 min（各自幂等、顺序无关）。
+        //   v==0（贴地笔）直接清零两个分量 → 抹平回原生。
+        static void SetBucketLift(Field f, int b, double v)
         {
             if (double.IsNaN(v)) return;
-            f.buckets[b] = v; // 直接覆盖：0 也写（下降笔可把之前抬高抹平回原生）
             f.active = true;
+            if (v > 0)
+            {
+                if (v > f.pos[b]) f.pos[b] = v;
+                f.neg[b] = 0; // 抬高笔同时清掉该桶的下降分量（后笔覆盖式抹平下降）
+            }
+            else if (v < 0)
+            {
+                if (v < f.neg[b]) f.neg[b] = v;
+                f.pos[b] = 0; // 下降笔同时清掉该桶的抬高分量
+            }
+            else { f.pos[b] = 0; f.neg[b] = 0; } // lift=0：抹平回原生
             double a = Math.Abs(v);
             if (a > f.max) f.max = a;
         }
 
-        // 兼容旧调用：只覆盖中心桶（不用高斯，语义=笔刷中心角度的目标高度）。
+        // 兼容旧调用：只覆盖中心桶（无横向铺展，语义=笔刷中心角度的目标高度）。
         public static void ApplyRaise(Planet p, double centerAng, double lift, double hw = 0)
         {
             if (p == null || double.IsNaN(lift)) return;
             if (lift > maxLift) lift = maxLift;
             if (lift < -maxLift) lift = -maxLift;
             var f = Get(p);
-            SetBucket(f, BucketOf(centerAng), lift);
+            SetBucketLift(f, BucketOf(centerAng), lift);
             f.version++;
         }
 
         public static void Clear(Planet p)
         {
             var f = Get(p);
-            Array.Clear(f.buckets, 0, BUCKETS);
+            Array.Clear(f.pos, 0, BUCKETS);
+            Array.Clear(f.neg, 0, BUCKETS);
             f.active = false; f.max = 0; f.version++;
         }
 
         // 从 elevation strokes 全量重放重建桶场（存档加载 / 撤销 / 重做 / 收笔共用）。
         // 点存"抬起后位置"：lift = rad - 纯原生地表半径（旁路 P7/桶场，避免重建自污染）。
-        // 沿相邻笔点横向铺开保证轨迹连续，避免大笔刷下笔点间距过疏导致峰间塌陷成尖刺。
+        // 平顶横铺：每个笔点在 [ang-hwAngle, ang+hwAngle] 内全域写同一 lift，
+        //   相邻笔点重叠区取 max(抬高)/min(下降) → 连成连续抬升带，不塌陷。
         public static void RebuildFromStrokes(Planet p, List<Stroke> strokes)
         {
             if (p == null) return;
             CaveBuilder.PrepareSurfacePublic(p); // 确保 nativeHeight 闭包指向该星球原生地表
             var f = Get(p);
-            Array.Clear(f.buckets, 0, BUCKETS);
+            Array.Clear(f.pos, 0, BUCKETS);
+            Array.Clear(f.neg, 0, BUCKETS);
             f.active = false; f.max = 0;
             if (strokes != null)
             {
@@ -118,11 +134,6 @@ namespace SFSCave
                 {
                     if (s == null || s.points == null || s.points.Count == 0) continue;
                     double strokeHw = s.HalfThickness > 0 ? s.HalfThickness : Config.halfThickness;
-
-                    // 覆盖式：笔刷扫过的角度桶直接写为笔刷目标高度（lift），
-                    //   后笔覆盖先笔，反复涂同一位置结果稳定；下降笔能压过之前的抬高笔。
-                    //   每个笔点沿角度横向铺开 hw/R 弧度（笔刷有宽度，拖出一条带），
-                    //   相邻笔点带重叠自然连成连续脊，不依赖补点密度。
                     double hwAngle = strokeHw / p.Radius;            // 笔刷半宽对应的角度
                     int hwBuckets = Math.Max(1, (int)Math.Ceiling(hwAngle / TAU * BUCKETS));
                     for (int i = 0; i < s.points.Count; i++)
@@ -130,21 +141,18 @@ namespace SFSCave
                         var pt = s.points[i];
                         double ang = Math.Atan2(pt.y, pt.x);
                         double rad = Math.Sqrt(pt.x * pt.x + pt.y * pt.y);
-                        // 必须用纯原生地表反算 lift：Rsurf 含桶场抬升，重建中会被前面点污染（递归）。
-                        //   NativeSurfaceRadius 走 nativeHeight 闭包（旁路 P7/桶场），恒为原生。
+                        // 必须用纯原生地表反算 lift（Rsurf 含桶场抬升，重建中会被前面点污染）。
                         double lift = rad - CaveBuilder.NativeSurfaceRadius(p, ang);
                         if (double.IsNaN(lift)) lift = 0;
                         if (lift > maxLift) lift = maxLift;
                         if (lift < -maxLift) lift = -maxLift;
-                        // 覆盖式：lift=0 也照写（抹平回原生）。不能 continue——否则贴地笔
-                        //   无法把之前的抬高抹平，"下降/抹平"体验会卡住。
 
-                        // 平顶横铺 [ang-hwAngle, ang+hwAngle]：笔刷圆盘覆盖的角度全写该笔目标高度。
+                        // 平顶横铺：笔刷覆盖角度内所有桶写同一 lift（全域同值，无横向衰减）。
                         int cb = BucketOf(ang);
                         for (int d = -hwBuckets; d <= hwBuckets; d++)
                         {
                             int bb = ((cb + d) % BUCKETS + BUCKETS) % BUCKETS;
-                            SetBucket(f, bb, lift);
+                            SetBucketLift(f, bb, lift);
                         }
                     }
                 }

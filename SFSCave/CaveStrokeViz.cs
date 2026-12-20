@@ -67,8 +67,9 @@ namespace SFSCave
                     {
                         // 斜接(miter)：相邻四边形严格共边，不再在拐角互相重叠 → alpha 不会叠加变黑
                         BandOffsets(seg, i, hw, out var L, out var Rt);
-                        vs.Add(To3(ClampBelow(L, R)));
-                        vs.Add(To3(ClampBelow(Rt, R)));
+                        double thRef = System.Math.Atan2(seg[i].y, seg[i].x); // 归属中心线点角度（笔迹同源）
+                        vs.Add(To3(ClampBelow(L, R, thRef)));
+                        vs.Add(To3(ClampBelow(Rt, R, thRef)));
                     }
                     for (int i = 0; i + 1 < seg.Count; i++)
                     {
@@ -138,12 +139,14 @@ namespace SFSCave
 
     // 把顶点钳制到地表以下（半径 ≤ Rsurf）：端帽/带宽越过地表的部分压回地表线，
         // 避免井口处冒出半圆。径向投影到地表半径，保持角度不变。
-        static Vec2 ClampBelow(Vec2 p, double R)
+        // thRef = 归属中心线点的角度（笔迹同源高度）：抬高场崖壁处 Rsurf 在几米内跳变数千米，
+        //   带宽边缘点因 hw 法向偏移角度跨到崖壁另一侧，若用其自身角度查 Rsurf 会被钳到崖壁底
+        //   → 黑带拖尾。用中心线点角度查地表则与笔迹同源，消除拖尾。
+        static Vec2 ClampBelow(Vec2 p, double R, double thRef)
         {
             double rad = System.Math.Sqrt(p.x * p.x + p.y * p.y);
             if (rad < 1e-9) return p;
-            double th = System.Math.Atan2(p.y, p.x);
-            double surf = CaveGeometry.Rsurf(th, R);
+            double surf = CaveGeometry.Rsurf(thRef, R);
             if (rad <= surf) return p;
             double s = surf / rad;
             return new Vec2(p.x * s, p.y * s);
@@ -226,15 +229,17 @@ namespace SFSCave
             double theta = System.Math.Atan2(ny, nx);
             double a0 = atStart ? theta : theta + System.Math.PI;
 
+            // 端帽半径=hw，扇形点角度会跨崖壁；钳制统一用中心线端点角度（笔迹同源）。
+            double thRef = System.Math.Atan2(center.y, center.x);
             int c = vs.Count;
-            vs.Add(To3(ClampBelow(center, R)));
+            vs.Add(To3(ClampBelow(center, R, thRef)));
             int firstRim = vs.Count;
             for (int k = 1; k < sides; k++)
             {
                 double ang = a0 + System.Math.PI * k / sides;
                 var p = new Vec2(center.x + System.Math.Cos(ang) * radius,
                                  center.y + System.Math.Sin(ang) * radius);
-                vs.Add(To3(ClampBelow(p, R)));
+                vs.Add(To3(ClampBelow(p, R, thRef)));
             }
 
             int prev = atStart ? leftIdx : rightIdx;

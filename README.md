@@ -2,7 +2,7 @@
 
 可挖穿的地下洞穴 mod for Spaceflight Simulator 1.7。
 
-**当前版本：2.0.0**
+**当前版本：2.0.1**
 
 > 旧版 v0.4.60 的完整源码仍保留在 git 历史中，可随时检出。
 
@@ -22,7 +22,7 @@
 1. 把 `dist/SFSCave.dll` 复制到游戏目录 `Mods/SFSCave/`（只需这一个 DLL）。
 2. 启动游戏并进入一个星球，用面板上的“挖掘”按钮打开挖掘模式，左键拖动挖洞。
 
-依赖：Harmony（游戏自带）、Unity Mod Loader。**最低游戏版本：1.6**（Mod 版本 2.0.0）。目标游戏：Spaceflight Simulator 1.7。
+依赖：Harmony（游戏自带）、Unity Mod Loader。**最低游戏版本：1.6**（Mod 版本 2.0.1）。目标游戏：Spaceflight Simulator 1.7。
 
 ## 操作
 

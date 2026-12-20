@@ -20,6 +20,7 @@ namespace SFSCave
         const float MinPixelStep = 8f;
         const double InterpRatio = 0.8;     // 补点间距 / 半厚
         const int InterpMaxPoints = 64;
+        const int InterpMaxPointsElev = 4096;   // 抬高笔横铺窗口窄(≈2hw)，横划需密补点防断开
         const double MinHalfThickness = 2.0;
         const double MaxHalfThickness = 5000.0;
 
@@ -367,7 +368,11 @@ namespace SFSCave
                     if (gap > wantStep)
                     {
                         int steps = (int)Math.Ceiling(gap / wantStep);
-                        if (steps > InterpMaxPoints) steps = InterpMaxPoints;
+                        // 抬高笔每个笔点只横铺 [ang±hwAngle]（窗口≈2hw≈24m）。补点上限 64
+                        // 在快速横划(一帧跨 3000m+)时把步长撑到 47~156m > 窗口 → 相邻笔点
+                        // 覆盖不重叠 → 抬高带断开成一串。抬高笔放宽到 4096 保证连续。
+                        int cap = CaveState.elevationMode ? InterpMaxPointsElev : InterpMaxPoints;
+                        if (steps > cap) steps = cap;
                         for (int i = 1; i < steps; i++)
                             CaveState.AppendRaw(planet, new Vec2(
                                 pend.Value.x + (local.x - pend.Value.x) * i / steps,

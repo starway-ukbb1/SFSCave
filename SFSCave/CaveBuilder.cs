@@ -658,6 +658,43 @@ namespace SFSCave
             const double maxStepArc = 8.0;
             double eps = 0.05 / R; // 5cm 角分辨率——米级缝也接得上，远小于 hw
 
+            // 洞壁链端点（补偿弧两端必须精确吸附到它们的实际坐标）。
+            // 抬高场崖壁处 Rsurf 在几米内跳变数千米：若用 Rsurf(th±eps) 重算端点半径，
+            // 5cm 的角偏移就足以让端点落到崖壁另一侧 → 补偿弧与洞壁链接不上 → 漏洞。
+            var wallEndPts = new List<Vec2>();
+            foreach (var wc in walls)
+            {
+                if (wc.pts.Count < 2) continue;
+                wallEndPts.Add(wc.pts[0]);
+                wallEndPts.Add(wc.pts[wc.pts.Count - 1]);
+            }
+            // 环绕角差（对任意角度——含展开后的 a0/a1——都正确）。
+            Func<double, double, double> angDist = (a, b) =>
+            {
+                double d = (a - b) % CaveGeometry.TAU;
+                if (d < 0) d += CaveGeometry.TAU;
+                if (d > Math.PI) d = CaveGeometry.TAU - d;
+                return d;
+            };
+            Func<double, Vec2, Vec2> snapEnd = (ang, fallback) =>
+            {
+                // 半径优先：只吸附到"位于正常地表 Rsurf 上"的洞壁链端点。
+                // 抬高场崖壁顶(R+lift)与崖壁底(R)角度极近但半径差数千米，
+                // 纯角度最近会误选崖壁底端点 → 补偿弧缩到崖壁底、接不上高原顶原生地表。
+                double rsTarget = CaveGeometry.Rsurf(ang, R);
+                Vec2 best = fallback;
+                double bestScore = double.MaxValue;
+                foreach (var we in wallEndPts)
+                {
+                    double d = angDist(Math.Atan2(we.y, we.x), ang);
+                    if (d > 4 * eps) continue; // 采样角取自洞壁顶点 ±eps，端点角距 ≤ eps
+                    double weRad = Math.Sqrt(we.x * we.x + we.y * we.y);
+                    double score = Math.Abs(weRad - rsTarget) + d * R; // 半径差为主，角度差折算弧长为次
+                    if (score < bestScore) { bestScore = score; best = we; }
+                }
+                return best;
+            };
+
             // 1) 采样角：洞壁顶点极角 ± EPS（捕捉井口壁端 / 高度场恢复点这两个跳变边界）
             var angles = new List<double>();
             foreach (var ch in walls)
@@ -699,7 +736,15 @@ namespace SFSCave
                 var merged = new List<int>(l); merged.AddRange(f); runs.Add(merged);
             }
 
-            // 4) 每段沿 Rsurf 按弧长加密成折线；展开跨 0 角度，端点落在井口壁端 / 恢复点
+            // 4) 逐【相邻采样点区间】生成折线（关键修复：侧面内联通洞的 0°顶面线 + 90°侧面线）。
+            //    旧算法用整段 run 的总角跨度算 sub，再在 [a0,a1] 上均匀采样 Rsurf(th)。
+            //    抬高场崖壁只有 1 桶宽（≈1.9m 弧长），远小于按总跨度算出的采样步长（8m+），
+            //    采样点直接跨过崖壁：顶面 R+lift 的点斜连到崖壁底 R 的点 → 一条 45° 斜线，
+            //    既不在顶面水平走、也不沿崖壁径向走。
+            //    新算法对每个区间独立加密并线性插值端点半径：
+            //      · 平台段 ra==rb → 半径不变、角度变 → 沿圆弧切向 = 0° 顶面线
+            //      · 崖壁段 ra→rb 骤变、角度几乎不变 → 径向 = 90° 侧面线
+            //    两段在崖壁拐角自然成直角，不再有斜线。
             var outChains = new List<Chain>();
             foreach (var run in runs)
             {
@@ -712,17 +757,56 @@ namespace SFSCave
                     while (a < prev - Math.PI) a += CaveGeometry.TAU; // 跨 0 回绕
                     angs.Add(a); prev = a;
                 }
-                double a0 = angs[0], a1 = angs[angs.Count - 1];
-                if (a1 - a0 < 1e-9) continue;
-                int sub = Math.Max(1, (int)Math.Ceiling((a1 - a0) * R / maxStepArc));
-                var pts = new List<Vec2>(sub + 1);
-                for (int s = 0; s <= sub; s++)
+                var pts = new List<Vec2>();
+                for (int j = 0; j < angs.Count - 1; j++)
                 {
-                    double th = a0 + (a1 - a0) * s / sub;
-                    double rad = CaveGeometry.Rsurf(th, R);
-                    pts.Add(new Vec2(rad * Math.Cos(th), rad * Math.Sin(th)));
+                    double ta = angs[j], tb = angs[j + 1];
+                    double ra = CaveGeometry.Rsurf(ta, R), rb = CaveGeometry.Rsurf(tb, R);
+                    double arc = Math.Abs(tb - ta) * R;          // 切向弧长
+                    double radial = Math.Abs(rb - ra);           // 径向落差（崖壁段可达数千米）
+                    // 按【实际线段长度】加密：平台段=切向弧长，崖壁段=径向落差。
+                    // 若只用 arc，崖壁段 arc≈0 → na=1 → 整根几千米径向线只有 2 点，
+                    // 进碰撞构建变成 2m 厚×几千米长的细长"刀片"实体矩形，易穿墙。
+                    double segLen = Math.Max(arc, radial);
+                    int na = Math.Max(1, (int)Math.Ceiling(segLen / maxStepArc));
+                    for (int k = 0; k <= na; k++)
+                    {
+                        double f = (double)k / na;
+                        double t = ta + (tb - ta) * f;
+                        double r = ra + (rb - ra) * f;
+                        pts.Add(new Vec2(r * Math.Cos(t), r * Math.Sin(t)));
+                    }
                 }
-                outChains.Add(new Chain(pts, false));
+                // 去掉区间接缝处的重复点（上一段 k==na 与下一段 k==0 同坐标）
+                var clean = new List<Vec2>(pts.Count);
+                foreach (var cp in pts)
+                {
+                    if (clean.Count > 0)
+                    {
+                        double dx = cp.x - clean[clean.Count - 1].x, dy = cp.y - clean[clean.Count - 1].y;
+                        if (dx * dx + dy * dy < 1e-6) continue;
+                    }
+                    clean.Add(cp);
+                }
+                if (clean.Count < 2) continue;
+                // 端点吸附：补偿弧两端必须精确落在洞壁链端点上，闭合碰撞边界。
+                // 普通地形下 Rsurf 连续，吸附量 < 5cm 无副作用；抬高场崖壁处则消除
+                // "补偿弧端点按 Rsurf(θ±eps) 重算 → 落到崖壁另一侧 → 接不上"的漏洞。
+                double a0 = angs[0], a1 = angs[angs.Count - 1];
+                clean[0] = snapEnd(a0, clean[0]);
+                clean[clean.Count - 1] = snapEnd(a1, clean[clean.Count - 1]);
+                // 碰撞体必须有厚度：ApplyEdgesGlobal.SafeExtendToSurface 要求点严格在
+                // 地表以下(rad <= Rsurf-0.05) 才肯朝岩石侧外扩；补偿链点正好落在 Rsurf 上
+                // → ok(0)=false → ext=0 → continue → 零厚度"刀片"碰撞体，火箭穿墙。
+                // 统一径向内缩 0.2m，保证 ok(0)=true、外扩 2m 实体段成立。
+                for (int q = 0; q < clean.Count; q++)
+                {
+                    double qr = Math.Sqrt(clean[q].x * clean[q].x + clean[q].y * clean[q].y);
+                    if (qr < 0.2) continue;
+                    double s = (qr - 0.2) / qr;
+                    clean[q] = new Vec2(clean[q].x * s, clean[q].y * s);
+                }
+                outChains.Add(new Chain(clean, false));
             }
             return outChains;
         }

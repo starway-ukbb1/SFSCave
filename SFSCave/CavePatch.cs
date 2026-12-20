@@ -128,10 +128,12 @@ namespace SFSCave
         }
 
         // ---- P6: Water_Rocket.FixedUpdate prefix ----
-        // 洞内浮力只按【自制水带 CaveOcean.InBand】判定。
-        //   - 火箭在洞内且落进水带(原生海 海底≤rad≤海面) → 放行原生水物理(浮力)。
-        //   - 否则(陆地洞/水带外) → 跳过水物理(空气腔)。
-        //   洞内判据 = 火箭到笔迹 spine 距离 ≤ hw。
+        // 水带判定完全接管原生：所有位置（洞内/洞外）一律按【自制水带 CaveOcean.InBand】决定浮力。
+        //   原生 GetTerrainHeightAtAngles 经 P7 叠加抬高场 lift，地形调节把盆地压到海面以下时
+        //   原生会误判为海 → 产生"隐形水"（没有水却托起火箭）。InBand 旁路 lift、按原生海底
+        //   判据，与视觉水体同源，彻底消除隐形水。
+        //   - 落进原生水带(海底≤rad≤海面) → 放行原生水物理(浮力)。
+        //   - 否则(陆地/盆地/水带外) → 跳过水物理。
         public static bool WaterRocketPrefix(object __instance)
         {
             try
@@ -152,29 +154,21 @@ namespace SFSCave
                 var pos = loc.position;
                 if (planet == null) return true;
                 double px = pos.x, py = pos.y;
-                var strokes = CaveState.Strokes(planet);
-                if (strokes.Count == 0) return true;
-                var p = new Vec2(px, py);
-                foreach (var st in strokes)
+
+                // 完全接管：不再要求"火箭在洞内"。所有位置一律按自制水带 InBand 判定。
+                //   InBand 旁路 P7 抬高场、按原生海底判据，与视觉水体同源：
+                //   地形调节把盆地压到海面以下（h+lift<0）时原生会误判为海产生隐形水，
+                //   接管后按原生 h 判据 → 盆地无水 → 跳过浮力，隐形水消失。
+                double rad = System.Math.Sqrt(px * px + py * py);
+                bool inBand = CaveOcean.InBand(planet, px, py);
+                if (!p6Logged)
                 {
-                    double hw = st.HalfThickness > 0 ? st.HalfThickness : Config.halfThickness;
-                    bool inThisHole = false;
-                    for (int i = 0; i + 1 < st.points.Count; i++)
-                        if (CaveGeometry.DistPtSeg(p.x, p.y, st.points[i], st.points[i + 1]) <= hw)
-                        { inThisHole = true; break; }
-                    if (!inThisHole) continue;
-                    // 水带判定（唯一判据）：原生海区域放行浮力；陆地洞/水带外跳过。
-                    double rad = System.Math.Sqrt(px * px + py * py);
-                    bool inBand = CaveOcean.InBand(planet, px, py);
-                    if (!p6Logged)
-                    {
-                        Debug.Log(inBand
-                            ? $"[SFSCave] P6: 水带内(rad={rad:F0}) → 放行浮力"
-                            : $"[SFSCave] P6: 水带外/空气腔(rad={rad:F0}) → 跳过水物理");
-                        p6Logged = true;
-                    }
-                    return inBand; // true=放行原水物理(浮力); false=跳过
+                    Debug.Log(inBand
+                        ? $"[SFSCave] P6: 水带内(rad={rad:F0}) → 放行浮力"
+                        : $"[SFSCave] P6: 水带外/盆地/空气腔(rad={rad:F0}) → 跳过水物理");
+                    p6Logged = true;
                 }
+                return inBand; // true=放行原水物理(浮力); false=跳过
             }
             catch { /* 异常时放行原逻辑，绝不因 mod 崩游戏 */ }
             return true;
@@ -222,6 +216,94 @@ namespace SFSCave
                 }
             }
             catch (Exception e) { Debug.LogWarning("[SFSCave] P7 TerrainSamples: " + e.Message); }
+        }
+
+        // ---- P9: 视觉 Chunk ctor postfix —— 海岸线选择性重算 ----
+        // 游戏海岸线是 shader 按 Chunk 构造时写进 UV 的高度编码实时画的（沙滩/浅水/深水）。
+        // 地形调节 P7 把 lift 叠加进 height[]，同一份 height 既用于顶点半径 又用于 UV 高度编码。
+        // 选择性策略：原生是海(h<0)且被抬高(lift>0) → UV 用 h+lift 重算（抬高造岛周围形成新海岸线）；
+        //   其余（调盆地/陆地调节）→ UV 锁原生 h（调盆地不冒假海岸线）。顶点半径始终含 lift 不动。
+        // UV 映射（对齐 Chunk.cs 反编译）：
+        //   uv4.x = height[k]            (k=0..pointCount-1，写在索引 k+1)
+        //   uv5.y = uv6.y = 1 - R/(R-height[k])
+        //   waterMesh.uv3.x = height[k]  (水体判海同源)
+        public static void ViewChunkPostfix(object __instance, double from, double size, int pointCount,
+            Planet planet)
+        {
+            try
+            {
+                if (!CaveState.enabled || planet == null || planet.data == null || !planet.data.hasWater) return;
+                if (!CaveBuilder.HasElevationField(planet)) return; // 无抬高场：原生海岸线，不动
+                var t = __instance.GetType();
+                var meshF = AccessTools.Field(t, "terrainMesh");
+                var waterF = AccessTools.Field(t, "waterMesh");
+                var terrainMesh = meshF?.GetValue(__instance) as Mesh;
+                var waterMesh = waterF?.GetValue(__instance) as Mesh;
+                if (terrainMesh == null) return;
+
+                double R = planet.Radius;
+                double from01 = (from + 1.0) % 1.0;
+                double ang0 = from01 * CaveGeometry.TAU;
+                double step = size * CaveGeometry.TAU / (pointCount - 1);
+                int n = Math.Min(pointCount, Math.Max(terrainMesh.uv4?.Length ?? 0, terrainMesh.uv5?.Length ?? 0) - 1);
+                if (n <= 0) return;
+
+                // 选择性重算：原生是海(nativeH<0)且被抬高(lift>0) → 用 nativeH+lift 重算海岸线
+                // （抬高造岛周围要形成新海岸线）；否则一律锁原生 nativeH（调盆地不冒假海岸线）。
+                // nativeH 旁路 P7（与 Rebuild 判海同源）；lift 直接读桶场，不受 geometrySampling 影响。
+                bool prev = CaveState.geometrySampling;
+                CaveState.geometrySampling = true;
+                float[] uvH = new float[n]; // 写进 UV 的高度编码
+                try
+                {
+                    for (int k = 0; k < n; k++)
+                    {
+                        double th = ang0 + step * k;
+                        double h;
+                        try { h = planet.GetTerrainHeightAtAngle(th, false); }
+                        catch { h = 0; }
+                        double lift = CaveBuilder.CachedElevation(planet, th);
+                        if (double.IsNaN(lift)) lift = 0;
+                        bool seaRaised = h < 0 && lift > 0; // 海里面抬的：重算
+                        uvH[k] = (float)(seaRaised ? h + lift : h);
+                    }
+                }
+                finally { CaveState.geometrySampling = prev; }
+
+                // uv4.x = height（原始米值）
+                var uv4 = terrainMesh.uv4;
+                if (uv4 != null)
+                {
+                    for (int k = 0; k < n && k + 1 < uv4.Length; k++)
+                        uv4[k + 1].x = uvH[k];
+                    terrainMesh.uv4 = uv4;
+                }
+                // uv5.y / uv6.y = 1 - R/(R-height)（归一化水深）
+                foreach (var fname in new[] { "uv5", "uv6" })
+                {
+                    var fp = typeof(Mesh).GetProperty(fname);
+                    var uv = fp?.GetValue(terrainMesh) as Vector2[];
+                    if (uv == null) continue;
+                    for (int k = 0; k < n && k + 1 < uv.Length; k++)
+                    {
+                        double denom = R - uvH[k];
+                        uv[k + 1].y = Math.Abs(denom) > 1e-6 ? (float)(1.0 - R / denom) : 0f;
+                    }
+                    fp.SetValue(terrainMesh, uv);
+                }
+                // waterMesh.uv3.x = height（水体判海同源）
+                if (waterMesh != null)
+                {
+                    var wuv3 = waterMesh.uv3;
+                    if (wuv3 != null)
+                    {
+                        for (int k = 0; k < n && k + 1 < wuv3.Length; k++)
+                            wuv3[k + 1].x = uvH[k];
+                        waterMesh.uv3 = wuv3;
+                    }
+                }
+            }
+            catch (Exception e) { Debug.LogWarning("[SFSCave] P9 coast-lock: " + e.Message); }
         }
 
         // ---- P8: RocketManager.GetSpawnLocation postfix ----
