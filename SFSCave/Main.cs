@@ -30,7 +30,8 @@ namespace SFSCave
                 PatchRocketSpawn(harmony);       // P8: 火箭发射落点走高度场（地形调节）
                 PatchViewChunk(harmony);         // P9: 视觉Chunk UV高度选择性重算 → 海岸线只随"海里面抬高"刷新
                 SpawnBrush();
-                Debug.Log("[SFSCave] reboot loaded: union-based wall edges + D1/D2/D3/D4.");
+                CaveL10n.Init();
+                Debug.Log("[SFSCave] reboot loaded: union-based wall edges + D1/D2/D3/D4; lang=" + CaveL10n.Code);
             }
             catch (Exception e) { Debug.LogException(e); }
         }
@@ -243,9 +244,9 @@ namespace SFSCave
         public override string ModNameID => "SFSCaveReboot";
         public override string DisplayName => "SFS Cave (Reboot)";
         public override string Author => "starway";
-        public override string ModVersion => "2.0.1";
+        public override string ModVersion => "2.1.0";
         public override string MinimumGameVersionNecessary => "1.6";
         public override string Description =>
-            "Dig playable underground caves with union-based wall collision, native terrain and ocean cross-sections, strokes save/undo and a draggable panel.";
+            "Dig playable underground caves with union-based wall collision, native terrain and ocean cross-sections, strokes save/undo and a draggable panel. 8 languages (auto-detected, switchable in panel).";
     }
 }

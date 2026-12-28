@@ -20,7 +20,7 @@ namespace SFSCave
         // 自绘资源
         static Texture2D texBg, texTitle, texBtn, texBtnHover, texBtnDis;
         static Texture2D texUndo, texRedo, texClear;
-        static GUIStyle labelStyle;
+        static GUIStyle labelStyle, toastStyle;
         static bool dragging;
         static Vector2 dragOff;
 
@@ -78,12 +78,19 @@ namespace SFSCave
                 fontSize = 12, normal = { textColor = C_INK },
                 alignment = TextAnchor.MiddleLeft
             };
+            toastStyle = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11, normal = { textColor = C_INK },
+                alignment = TextAnchor.MiddleLeft, wordWrap = true
+            };
         }
 
         public static void OnGUI()
         {
             if (!visible) return;
             Init();
+            CaveL10n.ApplyToStyle(labelStyle, 12);
+            CaveL10n.ApplyToStyle(toastStyle, 11);
             var ev = Event.current;
 
             // 标题栏拖动（自绘，不用 GUI.Window）
@@ -97,7 +104,8 @@ namespace SFSCave
             // 自绘面板背景
             GUI.DrawTexture(win, texBg);
             GUI.DrawTexture(titleRect, texTitle);
-            GUI.Label(new Rect(win.x + 10, win.y + 1, win.width - 20, 20), "SFSCave 洞穴", labelStyle);
+            GUI.Label(new Rect(win.x + 10, win.y + 1, win.width - 20, 20),
+                CaveL10n.T(CaveL10n.KTitle), labelStyle);
 
             var p = currentPlanet;
             int strokes = p != null ? CaveState.UndoCount(p) : 0;
@@ -106,24 +114,31 @@ namespace SFSCave
             const float bw = 128f, gap = 8f;
             float x0 = win.x + 12f;
             float step = bw + gap;
-            DrawBtn(new Rect(x0,            win.y + 26, bw, 30), "撤销", texUndo, strokes > 0, () => CaveBrush.RequestUndo());
-            DrawBtn(new Rect(x0 + step,     win.y + 26, bw, 30), "重做", texRedo, redo > 0, () => CaveBrush.RequestRedo());
-            DrawBtn(new Rect(x0 + step * 2, win.y + 26, bw, 30), "清空", texClear, strokes > 0, () => CaveBrush.RequestClear());
+            DrawBtn(new Rect(x0,            win.y + 26, bw, 30), CaveL10n.T(CaveL10n.KUndo), texUndo, strokes > 0, () => CaveBrush.RequestUndo());
+            DrawBtn(new Rect(x0 + step,     win.y + 26, bw, 30), CaveL10n.T(CaveL10n.KRedo), texRedo, redo > 0, () => CaveBrush.RequestRedo());
+            DrawBtn(new Rect(x0 + step * 2, win.y + 26, bw, 30), CaveL10n.T(CaveL10n.KClear), texClear, strokes > 0, () => CaveBrush.RequestClear());
 
             // 挖掘 / 抬高 互斥：同一时刻最多一个"开"（由 CaveBrush.CurrentMode 统一判定）
             int mode = CaveBrush.CurrentMode; // 0=关 1=挖掘 2=抬高
-            DrawBtn(new Rect(x0,        win.y + 62, bw, 30), mode == 1 ? "[挖] 开" : "挖掘", null, true, () => CaveBrush.RequestToggleBrush());
-            DrawBtn(new Rect(x0 + step, win.y + 62, bw, 30), debugActive ? "碰撞线 · 开" : "碰撞线 · 关", null, true, () => CaveBrush.RequestToggleDebug());
+            DrawBtn(new Rect(x0,        win.y + 62, bw, 30), mode == 1 ? CaveL10n.T(CaveL10n.KDigOn) : CaveL10n.T(CaveL10n.KDig), null, true, () => CaveBrush.RequestToggleBrush());
+            DrawBtn(new Rect(x0 + step, win.y + 62, bw, 30), debugActive ? CaveL10n.T(CaveL10n.KCollidersOn) : CaveL10n.T(CaveL10n.KCollidersOff), null, true, () => CaveBrush.RequestToggleDebug());
+            DrawBtn(new Rect(x0 + step * 2, win.y + 62, bw, 30),
+                CaveL10n.T(CaveL10n.KLanguage, CaveL10n.ShortLabel), null, true, () =>
+                {
+                    CaveL10n.Cycle();
+                    Toast(CaveL10n.T(CaveL10n.KToastLanguage, CaveL10n.DisplayName));
+                });
 
             // 第三行：地形调节（原“抬高”，职责=改高度场到笔刷位置；与挖掘互斥）
-            DrawBtn(new Rect(x0, win.y + 98, bw, 30), mode == 2 ? "[调] 开" : "地形调节", null, true, () => CaveBrush.RequestToggleElevation());
+            DrawBtn(new Rect(x0, win.y + 98, bw, 30), mode == 2 ? CaveL10n.T(CaveL10n.KTerrainOn) : CaveL10n.T(CaveL10n.KTerrain), null, true, () => CaveBrush.RequestToggleElevation());
 
             var c = GUI.color;
-            c = Time.unscaledTime < toastUntil ? C_WARN : C_INK;
+            bool showToast = Time.unscaledTime < toastUntil;
+            c = showToast ? C_WARN : C_INK;
             GUI.color = c;
-            GUI.Label(new Rect(x0 + step * 2, win.y + 62, win.width - 12f - step * 2 - 12f, 30),
-                Time.unscaledTime < toastUntil ? toast :
-                $"笔画:{strokes}  重做:{redo}", labelStyle);
+            GUI.Label(new Rect(x0 + step, win.y + 98, step + bw, 30),
+                showToast ? toast : CaveL10n.T(CaveL10n.KStatus, strokes, redo),
+                showToast ? toastStyle : labelStyle);
             GUI.color = Color.white;
         }
 

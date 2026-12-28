@@ -97,8 +97,10 @@ namespace SFSCave
             CavePanel.brushActive = on;
             SuppressPan = on;
             CaveState.suppressPan = on;
-            string label = mode == MODE_RAISE ? "地形调节" : (mode == MODE_DIG ? "挖掘" : "笔刷");
-            string msg = on ? (label + "：开") : "笔刷：关";
+            string msg = !on ? CaveL10n.T(CaveL10n.KToastBrushOff)
+                : mode == MODE_RAISE ? CaveL10n.T(CaveL10n.KToastTerrainOn)
+                : mode == MODE_DIG ? CaveL10n.T(CaveL10n.KToastDigOn)
+                : CaveL10n.T(CaveL10n.KToastBrushOff);
             CavePanel.Toast(msg);
             Debug.Log("[SFSCave] " + msg + (on ? "（互斥模式，另一模式已自动关闭）" : ""));
         }
@@ -136,7 +138,7 @@ namespace SFSCave
                 Debug.Log($"[SFSCave] collider debug 开: core线={core.Count} aux线={aux.Count}");
             }
             else CaveDebug.Clear(brush.vizRoot);
-            CavePanel.Toast(CaveDebug.Enabled ? "碰撞诊断：开" : "碰撞诊断：关");
+            CavePanel.Toast(CaveDebug.Enabled ? CaveL10n.T(CaveL10n.KToastDebugOn) : CaveL10n.T(CaveL10n.KToastDebugOff));
         }
 
         public static void RequestUndo()
@@ -153,7 +155,7 @@ namespace SFSCave
                 var rp = new Vec2(loc.position.x, loc.position.y);
                 if (CaveState.WouldBury(rp, last))
                 {
-                    CavePanel.Toast("拒绝撤销：火箭在该洞内，撤销会将其填埋");
+                    CavePanel.Toast(CaveL10n.T(CaveL10n.KToastUndoRejected));
                     Debug.Log("[SFSCave] undo rejected: rocket inside stroke");
                     return;
                 }
@@ -162,7 +164,7 @@ namespace SFSCave
             CaveBuilder.Rebuild(p);
             brush.vizVersion = -1;
             CaveSave.Save(p);
-            CavePanel.Toast("已撤销一笔");
+            CavePanel.Toast(CaveL10n.T(CaveL10n.KToastUndoDone));
         }
 
         public static void RequestRedo()
@@ -170,11 +172,11 @@ namespace SFSCave
             var brush = instance;
             if (brush == null || brush.planet == null) return;
             var p = brush.planet;
-            if (CaveState.RedoLast(p) == null) { CavePanel.Toast("无可重做"); return; }
+            if (CaveState.RedoLast(p) == null) { CavePanel.Toast(CaveL10n.T(CaveL10n.KToastRedoEmpty)); return; }
             CaveBuilder.Rebuild(p);
             brush.vizVersion = -1;
             CaveSave.Save(p);
-            CavePanel.Toast("已重做一笔");
+            CavePanel.Toast(CaveL10n.T(CaveL10n.KToastRedoDone));
         }
 
         public static void RequestClear()
@@ -186,7 +188,7 @@ namespace SFSCave
             CaveBuilder.Rebuild(p);
             brush.vizVersion = -1;
             CaveSave.Save(p);
-            CavePanel.Toast("已清空所有笔画");
+            CavePanel.Toast(CaveL10n.T(CaveL10n.KToastClearDone));
         }
 
         void Tick()
