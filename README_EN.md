@@ -2,11 +2,11 @@
 
 A terrain-editing cave mod for **Spaceflight Simulator 1.6 / 1.7 (PC / Steam)**.
 
-**Current version: 2.1.0** · [中文 README](README.md) · [Forum release post (BBCode)](FORUM_POST_EN.txt)
+**Current version: 2.2.0** · [中文 README](README.md) · [Forum release post (BBCode)](FORUM_POST_EN.txt)
 
 ## Features
 
-- **Dig playable caves** — turn on Dig mode and left-drag to carve tunnels and chambers you can actually fly into.
+- **Dig playable caves** — turn on Dig mode and left-drag to carve tunnels and chambers you can actually fly into. The native terrain mesh is cut along the cave wall outline, leaving real openings with terrain and coastline shading preserved.
 - **Terrain sculpting** — hold the brush above ground to raise terrain, or sink it into the ground to lower terrain. The surface follows the brush, can be painted repeatedly, and can be undone. Space center buildings and rocket spawn locations follow the sculpted surface.
 - **Solid cave walls** — wall colliders stay active around the whole circumference so fast rockets don't clip through; the native surface is lowered only at real cave openings, and untouched areas keep the game's original terrain.
 - **Ocean cross-sections** — in underground view, water is drawn from sea level down to the seabed with a coastline that matches the real terrain; cave cavities never trigger water physics by mistake.

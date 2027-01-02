@@ -99,6 +99,7 @@ namespace SFSCave
         {
             if (p == null) return false;
             if (Strokes(p).Count > 0) return true;
+            if (ImpactTerrain.Has(p)) return true;
             if (customChains.TryGetValue(Key(p), out var cc) && cc.Count > 0) return true;
             return false;
         }
@@ -323,3 +324,4 @@ namespace SFSCave
         // 抬高量由笔刷悬空高度直接决定，横向衰减宽度取 halfThickness（见 CaveRaiseState.ApplyRaise）。
     }
 }
+

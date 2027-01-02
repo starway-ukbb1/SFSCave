@@ -1,0 +1,82 @@
+==================== SFS FORUM POST (BBCode) ====================
+Suggested thread title: [PC 1.6/1.7] SFSCave v2.2.0 - Diggable Caves & Terrain Sculpting (8 Languages)
+
+[b]SFSCave 2.2.0[/b] — Dig your own underground cave network and sculpt the planet's surface, with solid wall collision, ocean cross-sections and per-planet autosave.
+
+[video]VIDEO_URL_20261228_212357_720p_clean.mp4[/video]
+[img]IMAGE_URL_hd_23.25.png[/img]
+[img]IMAGE_URL_hd_23.25_closeup.png[/img]
+[img]IMAGE_URL_hd_10.png[/img]
+
+[b]Download & requirements[/b]
+[b][url=https://github.com/starway-ukbb1/SFSCave/releases/download/v2.2.0/SFSCave.dll]Download SFSCave.dll (v2.2.0)[/url][/b]
+[url=https://github.com/starway-ukbb1/SFSCave]Source code[/url] · [url=https://github.com/starway-ukbb1/SFSCave/blob/main/README_EN.md]English README[/url] · [url=https://github.com/starway-ukbb1/SFSCave/blob/main/CHANGELOG.md]Changelog[/url]
+PC / Steam only, SFS 1.6–1.7. Requires the official mod loader and Harmony.
+
+[b]What it does[/b]
+[list]
+[*][b]Dig playable caves[/b] — enable Dig mode and left-drag to carve tunnels and chambers you can fly into. Multiple strokes merge into one continuous cavity, and the native terrain mesh is cut along the wall outline so cave openings are real holes in the surface.
+[*][b]Terrain sculpting[/b] — hold the brush above the ground to raise terrain, or sink it into the ground to lower it.
+[*][b]Solid cave walls[/b] — wall colliders stay active around the whole circumference so fast rockets don't clip through; areas without caves keep the game's original terrain.
+[*][b]Live preview[/b] — see digging and sculpting results while you drag.
+[*][b]Autosave & undo[/b] — saves per planet on mouse release; Undo / Redo / Clear on the panel (undo is refused if it would bury your rocket).
+[*][b]Collider debug overlay[/b] — cyan cave walls, yellow compensation arcs, magenta native height field, orange solid collider band.
+[*][b]8 languages[/b] — follows the in-game language on first launch; switchable from the panel. Chinese and Japanese use a dynamic OS CJK font.
+[/list]
+
+[b]Installation & controls[/b]
+[list=1]
+[*]Download [b]SFSCave.dll[/b].
+[*]Launch SFS → [b]Mod Loader[/b] → [b]Open Mods Folder[/b], drop the DLL into [b]Mods[/b], and restart.
+[*]Enter a planet, click [b]Dig[/b] on the draggable panel, then left-drag. Click [b]Terrain[/b] to sculpt instead.
+[/list]
+Panel rows: Undo / Redo / Clear · Dig / Collider debug / Language · Terrain sculpting & status. Drag the title bar to move the panel.
+
+[b]FAQ & known limitations[/b]
+[list]
+[*][b]Does it modify my vanilla saves?[/b] — No. Cave data is stored as plain text under [code]persistentDataPath/SFSCave/[/code], one set per planet, separate from the game's own saves.
+[*][b]The terrain texture stretches when I raise the ground.[/b] — Expected visual behavior: shoreline noise and UV layers follow terrain height. Collision and gameplay are unaffected.
+[*][b]The mod stopped working after a game update.[/b] — Terrain colliders are patched at runtime, so a game update may require a matching mod update. Please include your exact SFS version when reporting.
+[/list]
+
+[b]Feedback[/b]
+Found a bug or have a feature idea? Reply here or open an issue on [url=https://github.com/starway-ukbb1/SFSCave/issues]GitHub Issues[/url] with your SFS version, planet, and steps to reproduce. Future updates will be posted in this thread.
+
+==================== GITHUB RELEASE NOTES (Markdown) ====================
+# SFSCave v2.2.0
+
+Diggable underground caves and terrain sculpting for Spaceflight Simulator 1.6–1.7 (PC / Steam only).
+
+## Features
+
+- Diggable cave networks with solid full-circumference wall colliders and polygon-union geometry.
+- Bidirectional terrain sculpting (raise / lower).
+- Per-planet autosave, undo / redo / clear (undo is blocked if it would bury the active rocket).
+- Collider debug overlay and draggable IMGUI panel.
+
+## Installation
+
+Copy `SFSCave.dll` into `<Game>/Mods/SFSCave/` and restart the game. Requires the official mod loader and Harmony. Not compatible with mobile or iOS.
+
+---
+
+# SFSCave v2.2.0
+
+《Spaceflight Simulator》1.6–1.7 可挖洞穴与地形调节模组（仅 PC / Steam）。
+
+## 功能
+
+- 可挖洞穴网络：全周常驻洞壁碰撞，多边形并集几何，高速飞行不穿模。
+- 地形双向调节（抬高 / 降低）。
+- 按星球自动存档，支持撤销 / 重做 / 清空；撤销在会填埋当前火箭时自动拒绝。
+- 碰撞线诊断叠加层与可拖动面板。
+
+## 安装
+
+将 `SFSCave.dll` 复制到 `<Game>/Mods/SFSCave/` 并重启游戏。需要官方 mod loader 与 Harmony。不支持手机端与 iOS。
+
+==================== 中文社区简介（贴吧 / QQ群 / B站） ====================
+【SFSCave v2.2.0】可挖穿的地下洞穴 + 地形调节 Mod（PC 1.6/1.7）
+左键拖动即可挖出能飞进去的洞穴；笔刷悬空抬高地形、陷地降低地形，航天建筑与火箭发射点自动贴合。洞壁全周常驻碰撞不穿模，海洋剖面与原生地表精确衔接，按星球自动存档、支持撤销/重做、碰撞线诊断。
+面板支持 8 种语言（跟随游戏语言，可一键切换）：English / 简体中文 / Español / Français / Deutsch / Português / Русский / 日本語。
+仅 PC / Steam，不支持手机端。下载：https://github.com/starway-ukbb1/SFSCave

@@ -264,14 +264,17 @@ namespace SFSCave
         void RebuildVizIfNeeded()
         {
             if (planet == null || vizRoot == null) return;
-            int v = CaveState.Version(planet);
-            if (v != vizVersion)
+            int v=CaveState.elevationMode?0:CaveState.PendingCount(planet);
+            if(v!=vizVersion)
             {
-                // 黑带用【逐笔笔迹绘制】：笔迹中心线扩 hw = 洞的真实宽度，位置严格对应；
-                //   纯黑 alpha=1 叠加不加深 → 2笔完全重叠视觉上仍只算一笔（幂等）。
-                //   拖动中 AllActive 含 pending → 实时跟手；抬高模式只画已提交挖掘笔。
-                var vizStrokes = CaveState.elevationMode ? CaveState.Strokes(planet) : CaveState.AllActive(planet);
-                CaveStrokeViz.Rebuild(vizRoot, planet, vizStrokes);
+                // Preview only the unfinished stroke. Committed walls cut the mesh.
+                var preview=new List<Stroke>();
+                if(v>0)
+                {
+                    var all=CaveState.AllActive(planet);
+                    if(all.Count>0) preview.Add(all[all.Count-1]);
+                }
+                CaveStrokeViz.Rebuild(vizRoot,planet,preview);
                 vizVersion = v;
             }
             // debug 线跟随动态 chunk：玩家移动时游戏增删 collider chunk，新 chunk 有物理却没线。
@@ -460,3 +463,4 @@ namespace SFSCave
         }
     }
 }
+

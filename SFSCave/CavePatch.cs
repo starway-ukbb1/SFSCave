@@ -304,6 +304,7 @@ namespace SFSCave
                 }
             }
             catch (Exception e) { Debug.LogWarning("[SFSCave] P9 coast-lock: " + e.Message); }
+            finally { CaveCutaway.Register(__instance as SFS.World.Terrain.Chunk,planet,from,size); }
         }
 
         // ---- P8: RocketManager.GetSpawnLocation postfix ----
@@ -340,3 +341,4 @@ namespace SFSCave
         }
     }
 }
+

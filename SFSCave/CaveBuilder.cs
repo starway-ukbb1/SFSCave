@@ -338,6 +338,7 @@ namespace SFSCave
             var strokes = CaveState.AllActive(p); // 含拖动中的 pending 笔
             double R = surfR;
             var walls = CaveGeometry.UnionByClipping(strokes, Config.halfThickness, Config.capN, R, Config.edgeMax);
+            ImpactTerrain.Include(p,walls.chains);
             var custom = CaveState.CustomChains(p);
             if (custom.Count > 0)
                 foreach (var ch in custom)
@@ -382,6 +383,13 @@ namespace SFSCave
         // 一次喂一个精确多边形，不用多笔等宽 stroke 近似——这正是"直调内核"相对 stroke 方案的价值。
         public static int AddCrater(Planet p, double cx, double cy, double radius, double depth)
         {
+            var result=new List<Chain>();
+            CutBowl(p,cx,cy,radius,depth,result);
+            return CaveState.AddCustomChains(p,result);
+        }
+
+        internal static int CutBowl(Planet p,double cx,double cy,double radius,double depth,List<Chain> result,bool temporary=false)
+        {
             if (p == null || radius < 1 || depth < 1) return 0;
             PrepareSurface(p); // 确保 SurfFn 指向该星球的真实地表（裁剪用）
             double R = surfR;
@@ -392,58 +400,29 @@ namespace SFSCave
 
             // 解析碗剖面：沿切向 s∈[-radius, radius]，沿径向内陷 d(s)=depth·(1-(s/radius)²)。
             // 构造闭合多边形：上半支（坑壁，从坑口左→坑底→坑口右）+ 下半支（坑口外侧连线，略高于地表）。
-            const int SEG = 48;
-            var ring = new List<Vec2>();
-            for (int i = 0; i <= SEG; i++)
+            // A single parabola and its lid form a simple polygon. No boolean union
+            // is necessary. Start above the surface to avoid splitting the floor.
+            int n=Math.Max(48,(int)Math.Ceiling(2*Math.Sqrt(radius*radius+4*depth*depth)/Config.edgeMax));
+            if(n>8192) return 0;
+            // Cap impact complexity. At 192 segments a 1408 m bowl has <4 cm
+            // maximum chord error. The original public API retains its spacing.
+            if(temporary) n=Math.Min(192,n);
+            n+=(n&1);
+            var pts=new List<Vec2>(2*n+3);
+            double lift=depth*.05;
+            void Point(double s,double h) => pts.Add(new Vec2(cx+tx*s+ux*h,cy+ty*s+uy*h));
+            Point(-radius,lift);
+            for(int i=0;i<=n;i++)
             {
-                double s = -radius + 2 * radius * i / SEG;
-                double f = s / radius;
-                double d = depth * (1 - f * f);             // 该切向位置的坑深（向内）
-                ring.Add(new Vec2(cx + tx * s - ux * d, cy + ty * s - uy * d));
+                double f=2.0*i/n-1;
+                Point(radius*f,-depth*(1-f*f));
             }
-            // 坑口封口线：沿地表外侧略有隆起（回到起点），形成一个闭合的下凹多边形
-            // 用高于地表的包络点，保证 Union 后裁剪得到的是"开口朝地表"的碗形洞壁
-            double lipLift = depth * 0.05;
-            for (int i = SEG; i >= 0; i--)
-            {
-                double s = -radius + 2 * radius * i / SEG;
-                ring.Add(new Vec2(cx + tx * s + ux * lipLift, cy + ty * s + uy * lipLift));
-            }
-
-            // 直调通用多边形并集内核：MultiPolygon = [ Polygon = [ Ring = [Pt...] ] ]
-            var geom = new List<List<List<Pt>>>();
-            var poly = new List<List<Pt>>();
-            var pring = new List<Pt>();
-            foreach (var v in ring) pring.Add(new Pt(v.x, v.y));
-            poly.Add(pring); geom.Add(poly);
-            var merged = PolygonClipping.Union(geom);
-
-            int added = 0;
-            foreach (var pgon in merged)
-                foreach (var rg in pgon)
-                {
-                    var raw = new List<Vec2>();
-                    for (int i = 0; i < rg.Count; i++) raw.Add(new Vec2(rg[i].x, rg[i].y));
-                    if (raw.Count > 1 && Hypot(raw[0].x - raw[raw.Count - 1].x, raw[0].y - raw[raw.Count - 1].y) < 1e-6)
-                        raw.RemoveAt(raw.Count - 1);
-                    // 密化到 <= edgeMax
-                    var pts = new List<Vec2>();
-                    int n = raw.Count;
-                    for (int i = 0; i < n; i++)
-                    {
-                        var a = raw[i]; var b = raw[(i + 1) % n];
-                        double len = Hypot(b.x - a.x, b.y - a.y);
-                        int steps = Math.Max(1, (int)Math.Ceiling(len / Config.edgeMax));
-                        for (int k = 0; k < steps; k++)
-                            pts.Add(new Vec2(a.x + (b.x - a.x) * k / steps, a.y + (b.y - a.y) * k / steps));
-                    }
-                    pts.Add(new Vec2(pts[0].x, pts[0].y));
-                    foreach (var seg in CaveGeometry.ClipChainToSurface(pts, false, R))
-                        if (seg.pts.Count > 1 && CaveState.AddCustomChains(p, new List<Chain> { seg }) > 0) added++;
-                }
-            return added;
+            for(int i=n;i>=0;i--) Point(radius*(2.0*i/n-1),lift);
+            int start=result.Count;
+            foreach(var seg in CaveGeometry.ClipChainToSurface(pts,false,R))
+                if(seg.pts.Count>1) result.Add(seg);
+            return result.Count-start;
         }
-
         static double Hypot(double a, double b) { return Math.Sqrt(a * a + b * b); }
 
         // Rebuild 诊断日志门控：DBG墙链/洞底诊断/DBG线/CollectColliderGeometry 仅在排查时有用，
@@ -470,6 +449,7 @@ namespace SFSCave
             var walls = CaveGeometry.UnionByClipping(strokes, Config.halfThickness, Config.capN, R, Config.edgeMax);
             // 并入外部 mod（如 SMB 撞击坑）直调内核生成的成品洞壁链。
             // 这些 chains 已经是 planet-local 坐标、已裁剪到地表，直接作为洞壁参与高度场与边壁。
+            ImpactTerrain.Include(p,walls.chains);
             var custom = CaveState.CustomChains(p);
             if (custom.Count > 0)
             {
@@ -477,6 +457,7 @@ namespace SFSCave
                     if (ch != null && ch.pts != null && ch.pts.Count >= 2)
                         walls.chains.Add(ch);
             }
+            CaveCutaway.Update(p,walls.chains);
             long tUnion = sw.ElapsedMilliseconds;
             CacheWalls(p, walls.chains); // for P5 height hook
             if (VerboseDiagnostics)
@@ -1325,3 +1306,6 @@ namespace SFSCave
         }
     }
 }
+
+
+
